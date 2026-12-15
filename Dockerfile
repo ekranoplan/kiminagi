@@ -10,6 +10,8 @@ RUN git apply /tmp/gfx1101.patch && \
     -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
     && cmake --build build --target llama --parallel 14
+COPY licenses/*.txt /tmp/kiminagi-licenses/
+RUN cmp LICENSE /tmp/kiminagi-licenses/llama.cpp.txt
 COPY src src-kiminagi
 COPY benchmark/*.cpp benchmark/*.h benchmark/
 RUN set -e; flags="-std=c++20 -O3 -Isrc-kiminagi -Isrc -Iinclude -Iggml/include"; \
@@ -21,6 +23,7 @@ RUN set -e; flags="-std=c++20 -O3 -Isrc-kiminagi -Isrc -Iinclude -Iggml/include"
 
 FROM rocm/dev-ubuntu-26.04:10.2.0-full
 COPY --from=build /engine/build/bin/ /opt/kiminagi/
+COPY --from=build /tmp/kiminagi-licenses/ /usr/share/doc/kiminagi/licenses/
 ENV GGML_CUDA_P2P=1
 ENV LD_LIBRARY_PATH=/opt/kiminagi:/opt/rocm/lib
 ENTRYPOINT ["/opt/kiminagi/kiminagi"]

@@ -109,3 +109,21 @@ suite の起動時の計算バッファは GPU 0／1 の順に220.20／1101.47 M
 短文 CLI 64トークンを rocprofv3 の kernel trace で再計測。起動数は133,090から98,261に減少。後半のカーネル実行時間のうち Q5_K の射影が11.8%、主要な Q8_0 行列ベクトル積が9.7%、IQ4_XS の expert が9.5%、Q6_K の出力射影が8.6%。出力射影は約417 MBを中央値699 µsで処理し、重み換算で約597 GB/s。単体では [公称帯域](rdna3.md) 624 GB/s に近い。キャッシュを含むため実 DRAM 帯域の測定値とは異なる。
 
 GGUF の重みを expert は8/256、埋め込みと追加予測層を除外して集計すると約2.66 GB/トークン。単一系列の層分割では両 GPU が順番に計算するため、1枚分の帯域で割った約235 tok/s が重み読み出しだけの参考値になる。KV、活性値、依存待ち、キャッシュを含まない。次に調べるなら IQ4_XS の読み出しと復号の重なり、長文での Attention とグラフ再確保の時間を個別に測る。演算順を変える候補は同じ回帰試験で再検証する。
+
+## 第三者ライセンス
+
+[licenses/](../licenses/) は kiminagi が利用・改変している第三者コードの表示を収録する。kiminagi 独自部分へのライセンス指定は含まない。パッチを配布するときも表示を添える。
+
+| 表示 | 対象と出典 |
+|---|---|
+| [llama.cpp.txt](../licenses/llama.cpp.txt) | llama.cpp と ggml、パッチ内の上流由来コード。[固定版の MIT 原文](https://github.com/ggml-org/llama.cpp/blob/17cc84664dc95481dbd1dd3bf207a67a81261269/LICENSE) |
+| [YaRN.txt](../licenses/YaRN.txt) | ggml の CPU と HIP の YaRN 実装。固定版の ggml/src/ggml-cpu/ops.cpp と ggml/src/ggml-cuda/rope.cu にある帰属表示と MIT 条文 |
+| [llamafile-sgemm.txt](../licenses/llamafile-sgemm.txt) | CPU バックエンドの ggml/src/ggml-cpu/llamafile/sgemm.cpp 冒頭の Mozilla Foundation の許諾文 |
+
+Dockerfile はビルドした llama.cpp の LICENSE と収録した本文を cmp で照合する。固定コミット更新時は個別の帰属表示や追加依存も点検する。実行用イメージでの確認方法は以下の通り。
+
+```sh
+docker run --rm --entrypoint sh kiminagi -c 'cat /usr/share/doc/kiminagi/licenses/*.txt'
+```
+
+ROCm のベースイメージが含む表示（/opt/rocm/core-10.2/share/doc/ 等）は保持する。GGUF は実行時に読み取り専用でマウントし、イメージには含めない。ベースイメージやモデルを再配布する場合はそれぞれの配布条件を別途確認する。
