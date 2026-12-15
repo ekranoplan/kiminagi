@@ -363,7 +363,7 @@
 
      // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
 -    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
-+    ggml_tensor * logits_t = n_rows == 1 && samplers.size() == 1 && res->t_logits->ne[0] == 248320
++    ggml_tensor * logits_t = ubatch.n_tokens == 1 && n_rows == 1 && samplers.size() == 1 && res->t_logits->ne[0] == 248320
 +        ? res->t_logits : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
 
      for (const auto & entry : samplers) {
