@@ -1,3 +1,27 @@
+--- a/ggml/src/ggml-cuda/argmax.cu
++++ b/ggml/src/ggml-cuda/argmax.cu
+@@ -2,6 +2,7 @@
+ #include <cstdint>
+
+ #include "argmax.cuh"
++#include "kiminagi-greedy.cuh"
+ #include "common-context.cuh"
+ #include "common-reduce.cuh"
+ #include "sum.cuh"
+@@ -83,6 +84,13 @@
+
+     cudaStream_t stream = ctx.stream();
+
++    if (nrows == 1 && ne00 == kiminagi::vocab) {
++        ggml_cuda_pool_alloc<kiminagi::Candidate> scratch(ctx.pool(), kiminagi::tiles * kiminagi::lanes);
++        kiminagi::vocabulary_tiles<<<dim3(8, kiminagi::tiles), 128, 0, stream>>>(src0_d, scratch.get());
++        kiminagi::select_token<<<1, kiminagi::lanes, 0, stream>>>(scratch.get(), dst_d);
++        return;
++    }
++
+     const int64_t num_blocks = nrows;
+     const int64_t num_threads = std::min<int64_t>(1024, (ne00 + WARP_SIZE - 1) / WARP_SIZE * WARP_SIZE);
+     const dim3 blocks_dim(num_threads, 1, 1);
 --- a/ggml/src/ggml-cuda/common-context.cuh
 +++ b/ggml/src/ggml-cuda/common-context.cuh
 @@ -169,13 +169,13 @@
@@ -78,14 +102,15 @@
  void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,7 @@
++#include "common-math.cuh"
  #include "common-arch.cuh"
  #include "common-context.cuh"
 +#include "common-reduce.cuh"
  #include "fusion.cuh"
  #include "graph.cuh"
  #include "binbcast.cuh"
-@@ -20,6 +21,7 @@
+@@ -20,6 +22,7 @@
  #include "ssm-scan.cuh"
  #include "topk-moe.cuh"
  #include "unary.cuh"
@@ -93,7 +118,7 @@
 
  #include <algorithm>
  #include <cstring>
-@@ -1992,8 +1994,259 @@
+@@ -1992,8 +1995,310 @@
      return idxs[3] - i;
  }
 
@@ -211,6 +236,56 @@
 +    qwen4_gdn_norm<<<32, 32, 0, ctx.stream()>>>((const float4 *)rms->src[0]->data,
 +        (const float4 *)mul->src[1]->data, (const float4 *)sig->src[0]->data,
 +        (float4 *)dst->data, (block_q8_1 *)scratch->data, ggml_get_op_params_f32(rms, 0));
++    return true;
++}
++
++// Reproduce the F32 MMVF reduction for a scalar shared-expert gate.
++// A single workgroup can broadcast its result without a second launch.
++static __global__ void qwen4_gate_dot(const float2 * weights, const float2 * input,
++        const float * shared, const float * routed, float * out) {
++    __shared__ float partial[8];
++    const int tid = threadIdx.x;
++    float dot = 0.0f;
++    #pragma unroll
++    for (int j = tid; j < 1024; j += 256) {
++        ggml_cuda_mad(dot, weights[j].x, input[j].x);
++        ggml_cuda_mad(dot, weights[j].y, input[j].y);
++    }
++    dot = warp_reduce_sum<32, true>(dot);
++    if (tid % 32 == 0) partial[tid/32] = dot;
++    __syncthreads();
++    float w = warp_reduce_sum<32, true>(tid % 32 < 8 ? partial[tid % 32] : 0.0f);
++    w = 1.0f / (1.0f + expf(-__shfl(w, 0, 32)));
++    asm volatile("" : "+v"(w));
++    #pragma unroll
++    for (int j = tid; j < 2048; j += 256) {
++        float product = shared[j] * w;
++        asm volatile("" : "+v"(product));
++        out[j] = routed[j] + product;
++    }
++}
++
++static bool try_qwen4_gate_dot(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
++    auto * dot = graph->nodes[i];
++    if (dot->op != GGML_OP_MUL_MAT || !ggml_is_scalar(dot) ||
++        ggml_nelements(dot->src[0]) != 2048 || ggml_nelements(dot->src[1]) != 2048 ||
++        ggml_get_src_scale(dot, 0) || i+3 >= graph->n_nodes ||
++        !ggml_can_fuse_subgraph(graph, i, { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i+3 }))
++        return false;
++    auto * sig = graph->nodes[i+1];
++    auto * mul = graph->nodes[i+2];
++    auto * add = graph->nodes[i+3];
++    if (sig->src[0] != dot || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
++        mul->src[1] != sig || add->src[1] != mul || ggml_nelements(add) != 2048 ||
++        !ggml_are_same_shape(mul->src[0], add) || !ggml_are_same_shape(add->src[0], add)) return false;
++    for (auto * t : { dot->src[0], dot->src[1], dot, sig, mul->src[0], mul, add->src[0], add }) {
++        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) return false;
++    }
++    for (auto * t : { mul->src[0], add->src[0] })
++        if (t->data != add->data && ggml_cuda_tensors_overlap(t, add)) return false;
++    qwen4_gate_dot<<<1, 256, 0, ctx.stream()>>>((const float2 *)dot->src[0]->data,
++        (const float2 *)dot->src[1]->data, (const float *)mul->src[0]->data,
++        (const float *)add->src[0]->data, (float *)add->data);
 +    return true;
 +}
 +
@@ -348,12 +423,13 @@
  // try and fuse nodes and return the number of nodes to skip
  int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 +    if (try_qwen4_gdn_norm(*cuda_ctx, cgraph, i)) return 5;
++    if (try_qwen4_gate_dot(*cuda_ctx, cgraph, i)) return 3;
 +    if (try_qwen4_gate(*cuda_ctx, cgraph, i)) return 2;
 +    if (int n = try_qwen4_hc(*cuda_ctx, cgraph, i)) return n;
      if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
          return n;
      }
-@@ -2560,6 +2813,7 @@
+@@ -2560,6 +2865,7 @@
      }
 
      if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
@@ -361,7 +437,7 @@
          ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
          return 2;
      }
-@@ -2705,6 +2959,17 @@
+@@ -2705,6 +3011,17 @@
      return src1;
  }
 
@@ -379,7 +455,7 @@
  const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
      if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
          return nullptr;
-@@ -2713,12 +2978,13 @@
+@@ -2713,12 +3030,13 @@
      const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
      const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
      if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
@@ -395,7 +471,7 @@
              ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
          return nullptr;
      }
-@@ -2768,6 +3034,16 @@
+@@ -2768,6 +3086,16 @@
      for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
          ggml_tensor * node = cgraph->nodes[i];
          ggml_tensor * mul  = cgraph->nodes[i + 1];
@@ -412,7 +488,7 @@
          if (node->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
              continue;
          }
-@@ -2779,6 +3055,13 @@
+@@ -2779,6 +3107,13 @@
          if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
              continue;
          }
@@ -426,7 +502,7 @@
          producers[mul] = { i, -1 };
      }
 
-@@ -2797,7 +3080,8 @@
+@@ -2797,7 +3132,8 @@
              continue;
          }
          auto it = producers.find(ggml_cuda_convert_producer(src1));
@@ -462,6 +538,18 @@
          // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
          // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
          const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -4798,7 +4798,8 @@
+     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
+
+     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
+-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
++    ggml_tensor * logits_t = n_rows == 1 && samplers.size() == 1 && res->t_logits->ne[0] == 248320
++        ? res->t_logits : ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
+
+     for (const auto & entry : samplers) {
+         if (entry.second->iface->backend_reset) {
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1028,6 +1028,13 @@

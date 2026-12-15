@@ -3,6 +3,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-bui
 WORKDIR /engine
 RUN git init && git remote add origin https://github.com/ggml-org/llama.cpp && \
     git fetch --depth=1 origin 17cc84664dc95481dbd1dd3bf207a67a81261269 && git checkout FETCH_HEAD
+COPY src/greedy.cuh ggml/src/ggml-cuda/kiminagi-greedy.cuh
 COPY patches/gfx1101.patch /tmp/gfx1101.patch
 RUN git apply /tmp/gfx1101.patch && \
     HIPCXX=/opt/rocm/llvm/bin/clang++ HIP_PATH=/opt/rocm cmake -B build -G Ninja \
