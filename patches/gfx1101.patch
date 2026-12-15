@@ -24,3 +24,190 @@
          // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
          // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
          const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
+@@ -1655,7 +1665,7 @@
+
+ void ggml_cuda_mul_mat_vec_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+-        const ggml_cuda_mm_fusion_args_host * fusion) {
++        const ggml_cuda_mm_fusion_args_host * fusion, const void * prequantized) {
+     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
+     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
+     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+@@ -1750,7 +1760,7 @@
+
+     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+     // [TAG_CONVERT_SCRATCH] the producer of src1 may have written the q8_1 rows already
+-    const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
++    const void * src1_q8_1_d = prequantized ? prequantized : ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
+     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+     if (src1_q8_1_d == nullptr) {
+         src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -10,7 +10,8 @@
+ int get_mmvq_mmid_max_batch(ggml_type type, int cc);
+
+ void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
+-    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
++    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr,
++    const void * prequantized = nullptr);
+
+ void ggml_cuda_op_mul_mat_vec_q(
+     ggml_backend_cuda_context & ctx,
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1,5 +1,6 @@
+ #include "common-arch.cuh"
+ #include "common-context.cuh"
++#include "common-reduce.cuh"
+ #include "fusion.cuh"
+ #include "graph.cuh"
+ #include "binbcast.cuh"
+@@ -1992,8 +1993,89 @@
+     return idxs[3] - i;
+ }
+
++// Shared expert gating in single-token decode. Round the product before
++// adding the routed experts, as in the separate MUL and ADD kernels.
++static __global__ void qwen4_shared_gate(const float * gate, const float * shared,
++                                         const float * routed, float * out) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    float w = 1.0f / (1.0f + expf(-gate[0]));
++    asm volatile("" : "+v"(w));
++    float product = shared[i] * w;
++    asm volatile("" : "+v"(product));
++    out[i] = routed[i] + product;
++}
++
++static bool try_qwen4_gate(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
++    ggml_tensor * sig = graph->nodes[i];
++    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
++        !ggml_is_scalar(sig) || !ggml_can_fuse_subgraph(graph, i,
++            { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i + 2 })) return false;
++    ggml_tensor * mul = graph->nodes[i+1];
++    ggml_tensor * add = graph->nodes[i+2];
++    if (mul->src[1] != sig || add->src[1] != mul || ggml_nelements(add) != 2048 ||
++        !ggml_are_same_shape(mul->src[0], add) || !ggml_are_same_shape(add->src[0], add)) return false;
++    for (auto * t : { sig->src[0], sig, mul->src[0], mul, add->src[0], add }) {
++        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) return false;
++    }
++    if (ggml_cuda_tensors_overlap(sig->src[0], add)) return false;
++    for (auto * vec : { mul->src[0], add->src[0] }) {
++        if (vec->data != add->data && ggml_cuda_tensors_overlap(vec, add)) return false;
++    }
++    qwen4_shared_gate<<<8, 256, 0, ctx.stream()>>>((const float *) sig->src[0]->data,
++        (const float *) mul->src[0]->data, (const float *) add->src[0]->data, (float *) add->data);
++    return true;
++}
++
++// Qwen4 HC: scale all 260 outputs, activate the first 256 and prepare the
++// Q6_K projection input. The last four scaled values feed the residual path.
++static __global__ void qwen4_hc_input(const float * x, float * scaled, float * activated, block_q8_1 * packed) {
++    const int i = threadIdx.x;
++    const float v = i < 260 ? x[i] * 0.25f + 0.0f : 0.0f;
++    __syncthreads(); // an allocator may recycle x for the SiLU result
++    if (i < 260) scaled[i] = v;
++    if (i >= 256) return;
++
++    const float a = ggml_cuda_op_silu_single(v);
++    activated[i] = a;
++    const float amax = warp_reduce_max<QK8_1>(fabsf(a));
++    const float d = amax / 127.0f;
++    const int8_t q = amax == 0.0f ? 0 : roundf(a / d);
++    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
++    block_q8_1 & b = packed[i / QK8_1];
++    b.qs[i % QK8_1] = q;
++    if (i % QK8_1 == 0) b.ds = make_half2(d, d * sum);
++}
++
++static int try_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
++    ggml_tensor * scale = graph->nodes[i];
++    if (scale->op != GGML_OP_SCALE || scale->ne[0] != 260 || !ggml_is_vector(scale) ||
++        ggml_get_op_params_f32(scale, 0) != 0.25f || ggml_get_op_params_f32(scale, 1) != 0.0f) return 0;
++    int j = i + 1;
++    while (j < graph->n_nodes && graph->nodes[j]->op == GGML_OP_VIEW) ++j;
++    if (j + 1 >= graph->n_nodes) return 0;
++    ggml_tensor * act = graph->nodes[j];
++    ggml_tensor * mm = graph->nodes[j+1];
++    if (act->op != GGML_OP_UNARY || ggml_get_unary_op(act) != GGML_UNARY_OP_SILU ||
++        act->src[0]->view_src != scale || act->src[0]->view_offs != 0 ||
++        act->ne[0] != 256 || !ggml_is_vector(act) ||
++        mm->op != GGML_OP_MUL_MAT || mm->src[1] != act || mm->src[0]->type != GGML_TYPE_Q6_K ||
++        mm->ne[0] != 8192 || !ggml_is_vector(mm) || ggml_get_src_scale(mm, 0) ||
++        !(mm->flags & GGML_TENSOR_FLAG_COMPUTE) || !(act->flags & GGML_TENSOR_FLAG_COMPUTE)) return 0;
++    for (auto * t : { scale->src[0], scale, act->src[0], act, mm }) {
++        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) return 0;
++    }
++    if (ggml_cuda_tensors_overlap(scale, act)) return 0;
++    ggml_cuda_pool_alloc<block_q8_1> packed(ctx.pool(), 256 / QK8_1);
++    qwen4_hc_input<<<1, 288, 0, ctx.stream()>>>((const float *) scale->src[0]->data,
++        (float *) scale->data, (float *) act->data, packed.get());
++    ggml_cuda_mul_mat_vec_q(ctx, mm->src[0], act, nullptr, mm, nullptr, packed.get());
++    return j + 1 - i;
++}
++
+ // try and fuse nodes and return the number of nodes to skip
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    if (try_qwen4_gate(*cuda_ctx, cgraph, i)) return 2;
++    if (int n = try_qwen4_hc(*cuda_ctx, cgraph, i)) return n;
+     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+         return n;
+     }
+@@ -2705,6 +2784,15 @@
+     return src1;
+ }
+
++// Qwen4 HC flattens four normalized streams for one projection. Each
++// stream ends exactly at the MMVQ padding boundary: concatenating their
++// Q8_1 rows is byte-identical to quantizing the contiguous flattened row.
++static bool qwen4_flat_hc(const ggml_tensor * producer, const ggml_tensor * input) {
++    return producer->ne[0] == 2048 && input->ne[0] == 8192 &&
++           2048 % MATRIX_ROW_PADDING == 0 && ggml_nelements(input) == 8192 &&
++           ggml_nelements(producer) == 8192 && ggml_is_contiguous(producer);
++}
++
+ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
+     if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
+         return nullptr;
+@@ -2713,12 +2801,13 @@
+     const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
+     const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
+     if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
+-            ggml_nelements(producer) != ggml_nelements(src1) || producer->ne[0] != src1->ne[0]) {
++            ggml_nelements(producer) != ggml_nelements(src1) ||
++            (producer->ne[0] != src1->ne[0] && !qwen4_flat_hc(producer, src1))) {
+         return nullptr;
+     }
+
+     // written in the current graph_compute call, for all rows of src1
+-    if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
++    if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(producer) ||
+             ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
+         return nullptr;
+     }
+@@ -2797,7 +2886,8 @@
+             continue;
+         }
+         auto it = producers.find(ggml_cuda_convert_producer(src1));
+-        if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
++        if (it != producers.end() && j > it->second.norm + 1 &&
++                (it->first->ne[0] == src1->ne[0] || qwen4_flat_hc(it->first, src1))) {
+             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
+         }
+     }
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1028,6 +1028,13 @@
+     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
+     // the older pools come from the rows earlier ubatches wrote
+     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
++    // If top-k covers every pool, all causal keys including the unpooled
++    // tail are visible. Use the regular causal mask. Keep both cache writes
++    // above so later steps can switch back to sparse selection.
++    if (inp_kpool->n_group == 0 && ubatch.n_seqs == 1 && cparams.causal_attn &&
++        n_pool <= hparams.indexer_top_k / kpool) {
++        return nullptr;
++    }
+     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+     cb(pooled, "indexer_k", il);
