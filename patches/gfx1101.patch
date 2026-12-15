@@ -152,6 +152,24 @@
  }
 
  void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
+--- a/ggml/src/ggml-cuda/fattn-tile.cuh
++++ b/ggml/src/ggml-cuda/fattn-tile.cuh
+@@ -1003,6 +1003,15 @@
+     } else {
+         // Branch without out-of-bounds checks.
+         for (int k_VKQ_0 = blockIdx.y*nbatch_fa; k_VKQ_0 < k_VKQ_max; k_VKQ_0 += gridDim.y*nbatch_fa) {
++            // Qwen4 decode has a single mask shared by all query heads.
++            // Every wave tests the same 32 cells so all workgroup barriers
++            // remain uniform. Empty tiles contribute zero and preserve max.
++            if constexpr (DKQ == 256 && DV == 256 && ncols1 == 1 && ncols2 == 8 &&
++                          !bias_indexed && !use_kv_rows && nbatch_fa == 32 &&
++                          type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
++                if (ne01.z == 1 && maskh && ne11 > 2048 &&
++                    __all(__half2float(maskh[k_VKQ_0 + threadIdx.x]) == -INFINITY)) continue;
++            }
+             constexpr bool oob_check = false;
+             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, bias_indexed, use_sparse>
+                 (Q_tmp, K_h2, V_h2, maskh, ne01, logit_softcap, slope, KQ, KV_tmp,
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
 @@ -1,5 +1,7 @@
