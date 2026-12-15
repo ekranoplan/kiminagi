@@ -13,6 +13,29 @@ RX 7800 XT 16 GiB × 2 で Unsloth Qwen4-35B-A3B UD-IQ4_XS の単一リクエス
 - 約10.7 GiB の per_layer_token_embd はホストから必要な行だけ参照する。推論用の40層は連続した2区間に分け、GPU間での隠れ状態の受け渡しを1境界に抑える。
 - 1層を約456 MiB と見積もり、起動時の空きVRAM差から分割位置を決める。llama.cpp の配置計算には MTP 用の1層と出力も含める。MTP生成は使用しない。
 - Flash Attention とGPU側の greedy サンプリングを指定。モデルやバックエンドの更新時は、層数、テンプレート、GPU配置ログ、生成内容と速度を再確認する。
+
+### GPU 間の転送と入力処理（25c8795）
+
+Docker イメージで `GGML_CUDA_P2P=1` を設定した。固定版の [ggml 初期化処理](https://github.com/ggml-org/llama.cpp/blob/17cc84664dc95481dbd1dd3bf207a67a81261269/ggml/src/ggml-cuda/ggml-cuda.cu#L525-L541) は環境変数が存在すると、アクセス可能な GPU ペアについて明示的にピアアクセスを有効にする。HIP でも同じ変数を使う。比較のため明示設定を外す場合は `0` を設定しても有効になるため、次のように変数を削除する。
+
+```sh
+docker compose run --rm -T --entrypoint env kiminagi -u GGML_CUDA_P2P /opt/kiminagi/kiminagi '日本の首都は？' 32
+```
+
+RX 7800 XT 2台で双方向の hipDeviceCanAccessPeer と hipDeviceEnablePeerAccess の成功を確認した。8トークン生成のトレースでは、明示設定の有無にかかわらず Decode で GPU 0 から GPU 1 に毎ステップ32 KiB の hipMemcpyPeerAsync 呼び出しがあった。API 呼び出しだけでは物理的な転送経路を確定できない。
+
+同じ29層 / 11層の配置で quick を設定ごとに3回実行した中央値を示す。先に256の2設定を比較し、続いて512を計測した。
+
+| ピアアクセスの明示設定 | n_ubatch | Prefill ms | Decode tok/s |
+|---|---:|---:|---:|
+| なし | 256 | 208.45 | 73.27 |
+| あり | 256 | 208.29 | 73.40 |
+| あり | 512 | 202.35 | 74.01 |
+
+明示設定だけの速度差は測定のばらつきの範囲内。マイクロバッチを512にすると403トークンの入力を一括処理できる。quick で GPU 1 の計算用バッファは541.39 MiB から1,092.06 MiB に増えた。quick と同じ入力で変更前後の冒頭160トークンの出力がバイト単位で一致した。
+
+[変更前の軽量試験](../benchmark/log/20261215T131947Z-quick-2cffcd5-pMyGFK.csv) と [変更前の総合試験](../benchmark/log/20261215T132005Z-suite-2cffcd5-6ykSXn.csv) は 2cffcd5 の記録。[変更後の総合試験](../benchmark/log/20261215T133628Z-suite-25c8795-CgCMML.csv) では、入力5,939トークンの Prefill 中央値が2,507.30 ms から2,071.14 ms、23,739トークンでは10,921.50 ms から9,062.92 ms に短縮した。旧記録とは C++ 標準も異なるため、比較は構成全体の参考値とする。
+
 ### GPU最適化の参考資料
 
 [RX 7800 XT の計算特性と測定手順](rdna3.md) を参照する。単一系列の Decode では量子化重みの読み出し量と復号処理、長文の Prefill では行列積の WMMA 利用と入力の再利用を優先して調べる。gfx1101 の生成命令、VGPR 使用量、LDS 使用量を確認し、カーネル単体の速度と2台での推論速度を分けて評価する。演算の変更時は出力精度も比較する。
