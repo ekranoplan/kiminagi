@@ -2,3 +2,4 @@
 !src/
 !benchmark/*.cpp
 !benchmark/*.h
+!patches/*.patch

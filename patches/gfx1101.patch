@@ -1,0 +1,26 @@
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -577,6 +577,12 @@
+         return 1;
+     }
+     if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
++        // One wave covers 256 Q8_0 values or 512 Q6_K values. Drop only
++        // waves whose partial sums would be zero on these Qwen4 projections.
++        if (small_k && ncols_dst == 1) {
++            if (type == GGML_TYPE_Q8_0) return 2;
++            if (type == GGML_TYPE_Q6_K) return 1;
++        }
+         // RDNA3 (W7900): stricter whitelist than RDNA4.
+         // Q2_K / Q5_K / IQ4_XS regress in full quant sweeps.
+         if (ncols_dst == 1) {
+@@ -1341,6 +1347,10 @@
+     const int     blocks_per_iter_1warp = vdr * warp_size / qi;
+
+     const auto should_use_small_k = [&](int c_ncols_dst) {
++        if (table_id == MMVQ_PARAMETERS_RDNA3_0 && c_ncols_dst == 1) {
++            return (type == GGML_TYPE_Q8_0 && ncols_x == 512) ||
++                   (type == GGML_TYPE_Q6_K && ncols_x == 256);
++        }
+         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
+         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
+         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);

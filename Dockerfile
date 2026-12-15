@@ -8,6 +8,8 @@ RUN HIPCXX=/opt/rocm/llvm/bin/clang++ HIP_PATH=/opt/rocm cmake -B build -G Ninja
     -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
     && cmake --build build --target llama --parallel 14
+COPY patches/gfx1101.patch /tmp/gfx1101.patch
+RUN git apply /tmp/gfx1101.patch && cmake --build build --target llama --parallel 14
 COPY src src-kiminagi
 COPY benchmark/*.cpp benchmark/*.h benchmark/
 RUN set -e; flags="-std=c++20 -O3 -Isrc-kiminagi -Iinclude -Iggml/include"; \
