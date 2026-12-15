@@ -188,14 +188,17 @@
 
  #include <algorithm>
  #include <cstring>
-@@ -1992,8 +1995,15 @@
+@@ -1992,8 +1995,18 @@
      return idxs[3] - i;
  }
 
 +#include "qwen4-fusion.cuh"
 +
++#include "qwen4-pool.cuh"
++
  // try and fuse nodes and return the number of nodes to skip
  int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    if (try_qwen4_scores(*cuda_ctx, cgraph, i)) return 3;
 +    if (try_qwen4_gdn_norm(*cuda_ctx, cgraph, i)) return 5;
 +    if (try_qwen4_attention(*cuda_ctx, cgraph, i)) return 2;
 +    if (try_qwen4_gate_dot(*cuda_ctx, cgraph, i)) return 3;
@@ -204,7 +207,7 @@
      if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
          return n;
      }
-@@ -2367,6 +2377,23 @@
+@@ -2367,6 +2380,23 @@
              const ggml_tensor * src1 = up->src[1];
              const ggml_tensor * ids  = op == GGML_OP_MUL_MAT_ID ? up->src[2] : nullptr;
 
@@ -228,7 +231,7 @@
              if (ggml_cuda_should_fuse_mul_mat_vec_f(up, gate)) {
                  ggml_cuda_mm_fusion_args_host fusion_data{};
                  fusion_data.gate       = gate->src[0];
-@@ -2560,6 +2587,7 @@
+@@ -2560,6 +2590,7 @@
      }
 
      if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
@@ -236,7 +239,7 @@
          ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
          return 2;
      }
-@@ -2705,6 +2733,17 @@
+@@ -2705,6 +2736,17 @@
      return src1;
  }
 
@@ -254,7 +257,7 @@
  const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
      if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
          return nullptr;
-@@ -2713,12 +2752,13 @@
+@@ -2713,12 +2755,13 @@
      const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
      const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
      if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
@@ -270,7 +273,7 @@
              ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
          return nullptr;
      }
-@@ -2768,6 +2808,29 @@
+@@ -2768,6 +2811,29 @@
      for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
          ggml_tensor * node = cgraph->nodes[i];
          ggml_tensor * mul  = cgraph->nodes[i + 1];
@@ -300,7 +303,7 @@
          if (node->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
              continue;
          }
-@@ -2779,6 +2842,13 @@
+@@ -2779,6 +2845,13 @@
          if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
              continue;
          }
@@ -314,7 +317,7 @@
          producers[mul] = { i, -1 };
      }
 
-@@ -2797,7 +2867,8 @@
+@@ -2797,7 +2870,8 @@
              continue;
          }
          auto it = producers.find(ggml_cuda_convert_producer(src1));
