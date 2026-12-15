@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ $# != 2 ]]; then
+    echo 'usage: ./benchmark/verify BASE_IMAGE CANDIDATE_IMAGE' >&2
+    exit 2
+fi
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+# Compile the same driver for both images against the pinned llama.cpp ABI.
+builder=$(docker build -q --target build .)
+docker run --rm --entrypoint bash "$builder" -ec '
+    g++ -std=c++20 -O3 -Isrc-kiminagi -Iinclude -Iggml/include benchmark/verify.cpp engine.o \
+        -Lbuild/bin -Wl,-rpath-link,build/bin -lllama -lggml -lggml-base \
+        -Wl,--wrap=llama_sampler_sample,--wrap=llama_init_from_model -o /tmp/check
+    cat /tmp/check
+' >"$work/check"
+chmod +x "$work/check"
+printf 'services:\n  kiminagi:\n    image: ${CHECK_IMAGE:?}\n' >"$work/compose.yaml"
+for mode in logits tokens; do
+    for index in 1 2; do
+        echo "$mode ${!index}" >&2
+        CHECK_IMAGE="${!index}" docker compose -f compose.yaml -f "$work/compose.yaml" \
+            run --rm -T --entrypoint /tmp/check -v "$work/check:/tmp/check:ro" kiminagi "$mode" \
+            >"$work/$index" 2>"$work/run.log" || { tail -30 "$work/run.log" >&2; exit 1; }
+        grep ' samples$' "$work/run.log" >&2
+        test -s "$work/$index"
+    done
+    cmp "$work/1" "$work/2"
+    sha256sum "$work/1" | cut -d" " -f1
+    echo "$mode OK ($(wc -c <"$work/1") bytes)"
+done
