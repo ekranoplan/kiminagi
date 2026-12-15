@@ -1,3 +1,4 @@
 *
 !src/
 !benchmark/*.cpp
+!benchmark/*.h

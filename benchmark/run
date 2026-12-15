@@ -8,7 +8,7 @@ esac
 
 mkdir -p benchmark/log
 revision=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
-if [[ -n $(git status --porcelain -- src benchmark/*.cpp Dockerfile .dockerignore compose.yaml) ]]; then
+if [[ -n $(git status --porcelain -- src benchmark/*.cpp benchmark/*.h Dockerfile .dockerignore compose.yaml) ]]; then
     revision+=-dirty
 fi
 log=$(mktemp "benchmark/log/$(date -u +%Y%m%dT%H%M%SZ)-$mode-$revision-XXXXXX.csv")

@@ -8,4 +8,4 @@ struct Request {
     std::string text;
     int limit;
 };
-int execute(const std::vector<Request>& requests, bool benchmark);
+int execute(const std::vector<Request>& requests, bool benchmark, int capacity = context);

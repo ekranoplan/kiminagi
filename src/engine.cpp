@@ -11,7 +11,7 @@
 constexpr char model_path[] = "/model/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
 
 
-static void run(const std::vector<Request>& requests, bool benchmark) {
+static void run(const std::vector<Request>& requests, bool benchmark, int capacity) {
     ggml_backend_dev_t devices[3]{};
     int count = 0;
     size_t available[2]{};
@@ -44,7 +44,7 @@ static void run(const std::vector<Request>& requests, bool benchmark) {
     llama_sampler_chain_add(sampler.get(), llama_sampler_init_greedy());
     llama_sampler_seq_config config{0, sampler.get()};
     auto cp = llama_context_default_params();
-    cp.n_ctx = cp.n_batch = context;
+    cp.n_ctx = cp.n_batch = capacity;
     cp.n_ubatch = 256;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     cp.samplers = &config;
@@ -68,9 +68,9 @@ static void run(const std::vector<Request>& requests, bool benchmark) {
         std::string prompt = "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\n";
         prompt += text;
         prompt += "<|im_end|>\n<|im_start|>assistant\n<think></think>";
-        std::vector<llama_token> tokens(context);
-        int n = llama_tokenize(vocab, prompt.data(), prompt.size(), tokens.data(), context, true, true);
-        if (n <= 0 || n + limit > context) throw std::runtime_error("Prompt and generation exceed 4096 tokens");
+        std::vector<llama_token> tokens(capacity);
+        int n = llama_tokenize(vocab, prompt.data(), prompt.size(), tokens.data(), capacity, true, true);
+        if (n <= 0 || n + limit > capacity) throw std::runtime_error("Prompt and generation exceed context capacity");
 
         for (int i = 0; i < n; ++i) append(tokens[i], i);
         llama_batch_ext_set_output_logits(batch.get(), n-1, true);
@@ -110,14 +110,14 @@ static void run(const std::vector<Request>& requests, bool benchmark) {
     }
 }
 
-int execute(const std::vector<Request>& requests, bool benchmark) {
+int execute(const std::vector<Request>& requests, bool benchmark, int capacity) {
     llama_log_set([](ggml_log_level level, const char * msg, void *) {
         if (level != GGML_LOG_LEVEL_DEBUG) fputs(msg, stderr);
     }, nullptr);
     llama_backend_init();
     int status = 1;
     try {
-        run(requests, benchmark);
+        run(requests, benchmark, capacity);
         status = 0;
     } catch (const std::exception & e) {
         fprintf(stderr, "%s\n", e.what());
