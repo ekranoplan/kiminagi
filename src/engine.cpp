@@ -1,4 +1,5 @@
 #include "llama.h"
+#include "llama-ext.h"
 #include <algorithm>
 #include "engine.h"
 #include <cstdio>
@@ -60,6 +61,7 @@ static void run(const std::vector<Request>& requests, bool benchmark, int capaci
         return i;
     };
     if (benchmark) puts("case,prompt_tokens,max_tokens,prefill_ms,decode_steps,decode_tok_s");
+    bool first_request = true;
     for (const auto& [name, text, limit] : requests) {
         llama_memory_clear(llama_get_memory(ctx.get()), true);
         llama_sampler_reset(sampler.get());
@@ -75,6 +77,12 @@ static void run(const std::vector<Request>& requests, bool benchmark, int capaci
         for (int i = 0; i < n; ++i) append(tokens[i], i);
         llama_batch_ext_set_output_logits(batch.get(), n-1, true);
         auto start = ggml_time_us();
+        // The dense decode shortcut changes the graph layout. Restore the
+        // full prefill reservation once, not at every growing KV length.
+        if (!first_request && n > int(cp.n_ubatch) &&
+            !llama_graph_reserve(ctx.get(), cp.n_ubatch, 1, cp.n_ubatch))
+            throw std::runtime_error("Prefill reservation failed");
+        first_request = false;
         int64_t prefill = 0;
         int steps = 0;
         for (int i = 0; i < limit; ++i) {

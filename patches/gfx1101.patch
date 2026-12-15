@@ -1,59 +1,81 @@
---- a/ggml/src/ggml-cuda/mmvq.cu
-+++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -577,6 +577,12 @@
-         return 1;
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -169,13 +169,13 @@
+     GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
+ };
+
+-// the convert scratch of a producer, or nullptr; only the MUL of a fused RMS_NORM -> MUL has one
++// the convert scratch of a producer, or nullptr; written by a fused RMS_NORM -> MUL or gated HC_PRE
+ static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * producer) {
+-    if (producer->op != GGML_OP_MUL || producer->extra == nullptr) {
++    if ((producer->op != GGML_OP_MUL && producer->op != GGML_OP_DSV4_HC_PRE) || producer->extra == nullptr) {
+         return nullptr;
      }
-     if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
-+        // One wave covers 256 Q8_0 values or 512 Q6_K values. Drop only
-+        // waves whose partial sums would be zero on these Qwen4 projections.
-+        if (small_k && ncols_dst == 1) {
-+            if (type == GGML_TYPE_Q8_0) return 2;
-+            if (type == GGML_TYPE_Q6_K) return 1;
+     ggml_tensor * scratch = (ggml_tensor *) producer->extra;
+-    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a MUL must be its convert scratch");
++    GGML_ASSERT(scratch->op == GGML_OP_NONE && scratch->type == GGML_TYPE_I8 && scratch->extra == producer && "extra of a conversion producer must be its convert scratch");
+     return scratch;
+ }
+
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -1,4 +1,5 @@
+ #include "common-context.cuh"
++#include "common-reduce.cuh"
+ #include "common-launch.cuh"
+ #include "convert.cuh"
+ #include "dsv4-hc.cuh"
+@@ -123,7 +124,7 @@
+         const float * w_scale_in,
+         const float * w_base,
+         float w_scale_out,
+-        float w_bias_out) {
++        float w_bias_out, block_q8_1 * packed) {
+     ggml_cuda_pdl_lc();
+     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+     const int64_t nr = n_embd * n_tokens;
+@@ -153,6 +154,18 @@
+     }
+
+     dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
++    if constexpr (gated && std::is_same_v<T, float>) {
++        if (packed) {
++            const float a = scale * sum;
++            const float amax = warp_reduce_max<QK8_1>(fabsf(a));
++            const float d = amax / 127.0f;
++            const int8_t q = amax == 0.0f ? 0 : roundf(a / d);
++            const int qsum = warp_reduce_sum<QK8_1, true>((int) q);
++            block_q8_1 & b = packed[ir / QK8_1];
++            b.qs[ir % QK8_1] = q;
++            if (ir % QK8_1 == 0) b.ds = make_half2(d, d * qsum);
 +        }
-         // RDNA3 (W7900): stricter whitelist than RDNA4.
-         // Q2_K / Q5_K / IQ4_XS regress in full quant sweeps.
-         if (ncols_dst == 1) {
-@@ -1341,6 +1347,10 @@
-     const int     blocks_per_iter_1warp = vdr * warp_size / qi;
++    }
+ }
 
-     const auto should_use_small_k = [&](int c_ncols_dst) {
-+        if (table_id == MMVQ_PARAMETERS_RDNA3_0 && c_ncols_dst == 1) {
-+            return (type == GGML_TYPE_Q8_0 && ncols_x == 512) ||
-+                   (type == GGML_TYPE_Q6_K && ncols_x == 256);
+ // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
+@@ -333,6 +346,13 @@
+
+     GGML_ASSERT(!(gated && affine));
+
++    block_q8_1 * packed = nullptr;
++    if (gated && ctx.curr_stream_no == 0 && n_tokens == 1 && n_embd == 2048 && dst->type == GGML_TYPE_F32) {
++        if (ggml_tensor * scratch = ggml_cuda_convert_scratch(dst)) {
++            packed = (block_q8_1 *) scratch->data;
++            ctx.convert_scratch_set(scratch, 1, GGML_TYPE_Q8_1);
 +        }
-         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
-         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
-         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
-@@ -1655,7 +1665,7 @@
++    }
+     auto kernel = gated ? dsv4_hc_pre<true, false, T> : (affine ? dsv4_hc_pre<false, true, T> : dsv4_hc_pre<false, false, T>);
+     ggml_cuda_kernel_launch(kernel, launch_params,
+             (const T *) x->data, (const T *) weights->data, (T *) dst->data,
+@@ -342,7 +362,7 @@
+             nbd0 / sizeof(T), nbd1 / sizeof(T),
+             scale,
+             affine ? (const float *) mul->src[1]->data : nullptr, affine ? (const float *) add->src[1]->data : nullptr,
+-            affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f, affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f);
++            affine ? ggml_get_op_params_f32(weights_scale, 0) : 1.0f, affine ? ggml_get_op_params_f32(weights_scale, 1) : 0.0f, packed);
+ }
 
- void ggml_cuda_mul_mat_vec_q(
-         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
--        const ggml_cuda_mm_fusion_args_host * fusion) {
-+        const ggml_cuda_mm_fusion_args_host * fusion, const void * prequantized) {
-     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
-     GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
-     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
-@@ -1750,7 +1760,7 @@
-
-     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-     // [TAG_CONVERT_SCRATCH] the producer of src1 may have written the q8_1 rows already
--    const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
-+    const void * src1_q8_1_d = prequantized ? prequantized : ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
-     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
-     if (src1_q8_1_d == nullptr) {
-         src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
---- a/ggml/src/ggml-cuda/mmvq.cuh
-+++ b/ggml/src/ggml-cuda/mmvq.cuh
-@@ -10,7 +10,8 @@
- int get_mmvq_mmid_max_batch(ggml_type type, int cc);
-
- void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
--    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
-+    const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr,
-+    const void * prequantized = nullptr);
-
- void ggml_cuda_op_mul_mat_vec_q(
-     ggml_backend_cuda_context & ctx,
+ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale) {
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
 @@ -1,5 +1,6 @@
@@ -63,7 +85,15 @@
  #include "fusion.cuh"
  #include "graph.cuh"
  #include "binbcast.cuh"
-@@ -1992,8 +1993,89 @@
+@@ -20,6 +21,7 @@
+ #include "ssm-scan.cuh"
+ #include "topk-moe.cuh"
+ #include "unary.cuh"
++#include "vecdotq.cuh"
+
+ #include <algorithm>
+ #include <cstring>
+@@ -1992,8 +1994,103 @@
      return idxs[3] - i;
  }
 
@@ -120,6 +150,19 @@
 +    if (i % QK8_1 == 0) b.ds = make_half2(d, d * sum);
 +}
 +
++// Each 256-column Q6_K row has just 16 nonzero lane contributions.
++// RDNA3 reduces the two halves independently before combining them, so
++// placing another row in the otherwise empty half preserves the sum tree.
++static __global__ void qwen4_hc_up(const void * weights, const block_q8_1 * packed, float * out) {
++    static_assert(QI6_K / VDR_Q6_K_Q8_1_MMVQ == 16);
++    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 16;
++    const int lane = threadIdx.x % 16;
++    float x = vec_dot_q6_K_q8_1(weights, packed, row, lane * VDR_Q6_K_Q8_1_MMVQ);
++    asm volatile("" : "+v"(x)); // round before the first DPP addition
++    const float sum = warp_reduce_sum<16>(x);
++    if (lane == 0) out[row] = sum;
++}
++
 +static int try_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
 +    ggml_tensor * scale = graph->nodes[i];
 +    if (scale->op != GGML_OP_SCALE || scale->ne[0] != 260 || !ggml_is_vector(scale) ||
@@ -133,6 +176,7 @@
 +        act->src[0]->view_src != scale || act->src[0]->view_offs != 0 ||
 +        act->ne[0] != 256 || !ggml_is_vector(act) ||
 +        mm->op != GGML_OP_MUL_MAT || mm->src[1] != act || mm->src[0]->type != GGML_TYPE_Q6_K ||
++        mm->src[0]->ne[0] != 256 || !ggml_is_contiguous(mm->src[0]) ||
 +        mm->ne[0] != 8192 || !ggml_is_vector(mm) || ggml_get_src_scale(mm, 0) ||
 +        !(mm->flags & GGML_TENSOR_FLAG_COMPUTE) || !(act->flags & GGML_TENSOR_FLAG_COMPUTE)) return 0;
 +    for (auto * t : { scale->src[0], scale, act->src[0], act, mm }) {
@@ -142,7 +186,7 @@
 +    ggml_cuda_pool_alloc<block_q8_1> packed(ctx.pool(), 256 / QK8_1);
 +    qwen4_hc_input<<<1, 288, 0, ctx.stream()>>>((const float *) scale->src[0]->data,
 +        (float *) scale->data, (float *) act->data, packed.get());
-+    ggml_cuda_mul_mat_vec_q(ctx, mm->src[0], act, nullptr, mm, nullptr, packed.get());
++    qwen4_hc_up<<<1024, 128, 0, ctx.stream()>>>(mm->src[0]->data, packed.get(), (float *) mm->data);
 +    return j + 1 - i;
 +}
 +
@@ -153,7 +197,7 @@
      if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
          return n;
      }
-@@ -2705,6 +2784,15 @@
+@@ -2705,6 +2802,15 @@
      return src1;
  }
 
@@ -169,7 +213,7 @@
  const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
      if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
          return nullptr;
-@@ -2713,12 +2801,13 @@
+@@ -2713,12 +2819,13 @@
      const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
      const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
      if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
@@ -185,16 +229,59 @@
              ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
          return nullptr;
      }
-@@ -2797,7 +2886,8 @@
+@@ -2768,6 +2875,16 @@
+     for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
+         ggml_tensor * node = cgraph->nodes[i];
+         ggml_tensor * mul  = cgraph->nodes[i + 1];
++        // HC_PRE feeds several projections of the same stream. Keep the
++        // converted row until the last consumer, including fused MoE ops.
++        if (node->op == GGML_OP_DSV4_HC_PRE) {
++            node->extra = nullptr;
++            if (enabled && node->type == GGML_TYPE_F32 && node->ne[0] == 2048 &&
++                ggml_get_op_params_i32(node, 1) && ggml_is_contiguous(node)) {
++                producers[node] = { i, -1 };
++            }
++            continue;
++        }
+         if (node->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
+             continue;
+         }
+@@ -2797,7 +2914,8 @@
              continue;
          }
          auto it = producers.find(ggml_cuda_convert_producer(src1));
 -        if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
-+        if (it != producers.end() && j > it->second.norm + 1 &&
++        if (it != producers.end() && j > it->second.norm &&
 +                (it->first->ne[0] == src1->ne[0] || qwen4_flat_hc(it->first, src1))) {
              it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
          }
      }
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -577,6 +577,12 @@
+         return 1;
+     }
+     if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
++        // One wave covers 256 Q8_0 values or 512 Q6_K values. Drop only
++        // waves whose partial sums would be zero on these Qwen4 projections.
++        if (small_k && ncols_dst == 1) {
++            if (type == GGML_TYPE_Q8_0) return 2;
++            if (type == GGML_TYPE_Q6_K) return 1;
++        }
+         // RDNA3 (W7900): stricter whitelist than RDNA4.
+         // Q2_K / Q5_K / IQ4_XS regress in full quant sweeps.
+         if (ncols_dst == 1) {
+@@ -1341,6 +1347,10 @@
+     const int     blocks_per_iter_1warp = vdr * warp_size / qi;
+
+     const auto should_use_small_k = [&](int c_ncols_dst) {
++        if (table_id == MMVQ_PARAMETERS_RDNA3_0 && c_ncols_dst == 1) {
++            return (type == GGML_TYPE_Q8_0 && ncols_x == 512) ||
++                   (type == GGML_TYPE_Q6_K && ncols_x == 256);
++        }
+         // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
+         // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
+         const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -1028,6 +1028,13 @@
@@ -204,7 +291,7 @@
 +    // If top-k covers every pool, all causal keys including the unpooled
 +    // tail are visible. Use the regular causal mask. Keep both cache writes
 +    // above so later steps can switch back to sparse selection.
-+    if (inp_kpool->n_group == 0 && ubatch.n_seqs == 1 && cparams.causal_attn &&
++    if (n_tokens == 1 && inp_kpool->n_group == 0 && ubatch.n_seqs == 1 && cparams.causal_attn &&
 +        n_pool <= hparams.indexer_top_k / kpool) {
 +        return nullptr;
 +    }
