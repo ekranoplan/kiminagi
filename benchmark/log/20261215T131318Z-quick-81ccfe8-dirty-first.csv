@@ -1,0 +1,2 @@
+case,prompt_tokens,max_tokens,prefill_ms,decode_steps,decode_tok_s
+quick,41,64,57.96,63,73.59

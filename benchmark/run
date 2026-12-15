@@ -14,4 +14,5 @@ fi
 log=$(mktemp "benchmark/log/$(date -u +%Y%m%dT%H%M%SZ)-$mode-$revision-XXXXXX.csv")
 echo "Log: $log" >&2
 trap 'mv "$log" "$log.failed"' ERR
-docker compose run --build --rm -T --entrypoint "/opt/kiminagi/$mode" kiminagi | tee "$log"
+docker compose build >&2
+docker compose run --rm -T --entrypoint "/opt/kiminagi/$mode" kiminagi | tee "$log"
