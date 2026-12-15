@@ -45,7 +45,7 @@ static void run(const std::vector<Request>& requests, bool benchmark, int capaci
     llama_sampler_seq_config config{0, sampler.get()};
     auto cp = llama_context_default_params();
     cp.n_ctx = cp.n_batch = capacity;
-    cp.n_ubatch = 256;
+    cp.n_ubatch = 512;
     cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     cp.samplers = &config;
     cp.n_samplers = 1;

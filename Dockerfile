@@ -19,5 +19,6 @@ RUN set -e; flags="-std=c++20 -O3 -Isrc-kiminagi -Iinclude -Iggml/include"; \
 
 FROM rocm/dev-ubuntu-26.04:10.2.0-full
 COPY --from=build /engine/build/bin/ /opt/kiminagi/
+ENV GGML_CUDA_P2P=1
 ENV LD_LIBRARY_PATH=/opt/kiminagi:/opt/rocm/lib
 ENTRYPOINT ["/opt/kiminagi/kiminagi"]
