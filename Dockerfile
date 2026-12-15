@@ -8,8 +8,14 @@ RUN HIPCXX=/opt/rocm/llvm/bin/clang++ HIP_PATH=/opt/rocm cmake -B build -G Ninja
     -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF \
     -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
     && cmake --build build --target llama --parallel 14
-COPY src/main.cpp .
-RUN g++ -std=c++17 -O3 -Iinclude -Iggml/include main.cpp -Lbuild/bin -Wl,-rpath,/opt/kiminagi -Wl,-rpath-link,build/bin -lllama -lggml -lggml-base -o build/bin/kiminagi
+COPY src src-kiminagi
+COPY benchmark/*.cpp benchmark/
+RUN set -e; flags="-std=c++17 -O3 -Isrc-kiminagi -Iinclude -Iggml/include"; \
+    g++ $flags -c src-kiminagi/engine.cpp -o engine.o; \
+    for app in src-kiminagi/main benchmark/quick benchmark/suite; do \
+      g++ $flags "$app.cpp" engine.o -Lbuild/bin -Wl,-rpath,/opt/kiminagi -Wl,-rpath-link,build/bin \
+        -lllama -lggml -lggml-base -o "build/bin/${app##*/}"; \
+    done; mv build/bin/main build/bin/kiminagi
 
 FROM rocm/dev-ubuntu-26.04:10.2.0-full
 COPY --from=build /engine/build/bin/ /opt/kiminagi/

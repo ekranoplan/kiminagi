@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:-}" in
+    quick|suite) mode=$1 ;;
+    *) echo "usage: benchmark/run quick|suite" >&2; exit 2 ;;
+esac
+
+mkdir -p benchmark/log
+revision=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+if [[ -n $(git status --porcelain -- src benchmark/*.cpp Dockerfile .dockerignore compose.yaml) ]]; then
+    revision+=-dirty
+fi
+log=$(mktemp "benchmark/log/$(date -u +%Y%m%dT%H%M%SZ)-$mode-$revision-XXXXXX.csv")
+echo "Log: $log" >&2
+trap 'mv "$log" "$log.failed"' ERR
+docker compose run --build --rm -T --entrypoint "/opt/kiminagi/$mode" kiminagi | tee "$log"
