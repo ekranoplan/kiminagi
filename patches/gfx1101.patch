@@ -350,6 +350,55 @@
          // When K is small, increase rows_per_block to match nwarps so each warp has more work to do
          // Trigger when the full thread block covers all K blocks in a single loop iteration and few threads remain idle.
          const int  nwarps = calc_nwarps(type, c_ncols_dst, table_id);
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -151,22 +151,33 @@
+
+     const int row = blockIdx.x;
+     const int tid = threadIdx.x;
+-    __shared__ int histogram[NBINS];
+-
++    static_assert(BLOCK_SIZE == 256 && NBINS == BLOCK_SIZE);
++    // Count higher keys in descending bin order across eight RDNA waves.
++    const int bin = NBINS - 1 - tid;
++    const int lane = tid % 32;
++    const int wave = tid / 32;
++    __shared__ int totals[8];
++    top_k_radix_state state = states[row];
+     int count = 0;
+-    for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
+-        const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
+-        count += block_histograms[offset + tid];
+-    }
+-    histogram[tid] = count;
++    for (int block = 0; block < blocks_per_row; ++block) {
++        count += block_histograms[((size_t) row * blocks_per_row + block) * NBINS + bin];
++    }
++    int sum = count;
++    #pragma unroll
++    for (int offset = 1; offset < 32; offset *= 2) {
++        const int prev = __shfl_up(sum, offset, 32);
++        if (lane >= offset) sum += prev;
++    }
++    if (lane == 31) totals[wave] = sum;
+     __syncthreads();
+
+-    if (tid == 0) {
+-        top_k_radix_state state = states[row];
+-        int bin = NBINS - 1;
+-        while (bin > 0 && histogram[bin] < state.rank) {
+-            state.rank -= histogram[bin--];
+-        }
++    int above = sum - count;
++    #pragma unroll
++    for (int j = 0; j < 7; ++j) {
++        if (j < wave) above += totals[j];
++    }
++    if (above < state.rank && state.rank <= above + count) {
++        state.rank -= above;
+         state.prefix |= (uint32_t) bin << shift;
+         state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+         states[row] = state;
 --- a/ggml/src/ggml-cuda/topk-moe.cu
 +++ b/ggml/src/ggml-cuda/topk-moe.cu
 @@ -357,6 +357,8 @@
