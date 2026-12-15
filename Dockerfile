@@ -1,0 +1,17 @@
+FROM rocm/dev-ubuntu-26.04:10.2.0-full AS build
+RUN apt-get update && apt-get install -y --no-install-recommends cmake ninja-build git ca-certificates
+WORKDIR /engine
+RUN git init && git remote add origin https://github.com/ggml-org/llama.cpp && \
+    git fetch --depth=1 origin 17cc84664dc95481dbd1dd3bf207a67a81261269 && git checkout FETCH_HEAD
+RUN HIPCXX=/opt/rocm/llvm/bin/clang++ HIP_PATH=/opt/rocm cmake -B build -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1101 \
+    -DBUILD_SHARED_LIBS=ON -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_TESTS=OFF \
+    -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF \
+    && cmake --build build --target llama --parallel 14
+COPY src/main.cpp .
+RUN g++ -std=c++17 -O3 -Iinclude -Iggml/include main.cpp -Lbuild/bin -Wl,-rpath,/opt/kiminagi -Wl,-rpath-link,build/bin -lllama -lggml -lggml-base -o build/bin/kiminagi
+
+FROM rocm/dev-ubuntu-26.04:10.2.0-full
+COPY --from=build /engine/build/bin/ /opt/kiminagi/
+ENV LD_LIBRARY_PATH=/opt/kiminagi:/opt/rocm/lib
+ENTRYPOINT ["/opt/kiminagi/kiminagi"]
