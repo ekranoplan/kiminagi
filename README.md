@@ -65,6 +65,16 @@ docker compose run --rm kiminagi '1から100までの整数を順番にカンマ
 
 [拡大後の quick](benchmark/log/20261215T131947Z-quick-2cffcd5-pMyGFK.csv) は 72.66 tok/s。
 
+[拡大後の suite](benchmark/log/20261215T132005Z-suite-2cffcd5-6ykSXn.csv) は全15件が生成上限に到達した。以下は各3回の中央値。
+
+| 条件 | prefill ms | decode tok/s |
+|---|---:|---:|
+| short | 214.13 | 74.07 |
+| japanese | 213.09 | 73.76 |
+| code | 192.20 | 73.44 |
+| medium | 2507.30 | 70.60 |
+| long | 10921.50 | 65.92 |
+
 ### 2026-12-15 初回実測（旧条件）
 
 RX 7800 XT 2台、起動時空き 15704 / 8076 MiB、29層 / 11層。実装は 7b79202 に収録。[初回 suite](benchmark/log/20261215T131324Z-suite-81ccfe8-dirty-first.csv) の中央値を示す。
