@@ -11,6 +11,31 @@
 
 constexpr char model_path[] = "/model/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf";
 
+// This is the only sampler in the chain. The GPU returns a single ID,
+// while the host implementation is used when inspecting raw logits.
+static llama_sampler * make_greedy() {
+    static llama_sampler_i ops = [] {
+        llama_sampler_i api{};
+        api.name = [](const llama_sampler *) { return "kiminagi-greedy"; };
+        api.apply = [](llama_sampler *, llama_token_data_array * candidates) {
+            candidates->selected = 0;
+            for (size_t i = 1; i < candidates->size; ++i) {
+                if (candidates->data[i].logit > candidates->data[candidates->selected].logit)
+                    candidates->selected = i;
+            }
+        };
+        api.backend_init = [](llama_sampler *, ggml_backend_buffer_type_t buffer, uint32_t) {
+            return ggml_backend_dev_type(ggml_backend_buft_get_device(buffer)) == GGML_BACKEND_DEVICE_TYPE_GPU;
+        };
+        api.backend_apply = [](llama_sampler *, ggml_context * ctx, ggml_cgraph *, llama_sampler_data * data) {
+            data->sampled = ggml_argmax(ctx, data->logits);
+            data->logits = nullptr;
+        };
+        return api;
+    }();
+    return llama_sampler_init(&ops, nullptr);
+}
+
 
 static void run(const std::vector<Request>& requests, bool benchmark, int capacity) {
     ggml_backend_dev_t devices[3]{};
@@ -42,7 +67,7 @@ static void run(const std::vector<Request>& requests, bool benchmark, int capaci
     auto vocab = llama_model_get_vocab(model.get());
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
         llama_sampler_chain_init(llama_sampler_chain_default_params()), llama_sampler_free);
-    llama_sampler_chain_add(sampler.get(), llama_sampler_init_greedy());
+    llama_sampler_chain_add(sampler.get(), make_greedy());
     llama_sampler_seq_config config{0, sampler.get()};
     auto cp = llama_context_default_params();
     cp.n_ctx = cp.n_batch = capacity;
