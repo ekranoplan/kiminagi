@@ -93,7 +93,7 @@
 
  #include <algorithm>
  #include <cstring>
-@@ -1992,8 +1994,206 @@
+@@ -1992,8 +1994,259 @@
      return idxs[3] - i;
  }
 
@@ -159,6 +159,58 @@
 +    qwen4_post_norm<<<4, 512, 0, ctx.stream()>>>((float4 *)post->src[0]->data, (float4 *)post->src[1]->data,
 +        (float *)inject->data, (float4 *)norm->src[1]->data, (float4 *)post->data, (float4 *)norm->data,
 +        (block_q8_1 *)scratch->data, ggml_get_op_params_f32(rms, 0));
++    return true;
++}
++
++// Each wave handles one 128-wide GDN head, matching the vectorized
++// RMS reduction. Pack all 32 heads as one unpadded projection input.
++static __global__ void qwen4_gdn_norm(const float4 * x, const float4 * gamma, const float4 * gate,
++        float4 * dst, block_q8_1 * packed, float eps) {
++    const int i = blockIdx.x * 32 + threadIdx.x;
++    const float4 r = x[i], m = gamma[threadIdx.x], g = gate[i];
++    const float sq = r.x*r.x + r.y*r.y + r.z*r.z + r.w*r.w;
++    const float scale = rsqrtf(warp_reduce_sum<32>(sq) / 128.0f + eps);
++    float4 v = make_float4(scale*r.x*m.x, scale*r.y*m.y, scale*r.z*m.z, scale*r.w*m.w);
++    v.x *= 1.0f / (1.0f + expf(-g.x));
++    v.y *= 1.0f / (1.0f + expf(-g.y));
++    v.z *= 1.0f / (1.0f + expf(-g.z));
++    v.w *= 1.0f / (1.0f + expf(-g.w));
++    dst[i] = v;
++    const float peak = warp_reduce_max<8>(fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
++    const float d = peak / 127.0f;
++    char4 q;
++    q.x = peak == 0 ? 0 : roundf(v.x / d);
++    q.y = peak == 0 ? 0 : roundf(v.y / d);
++    q.z = peak == 0 ? 0 : roundf(v.z / d);
++    q.w = peak == 0 ? 0 : roundf(v.w / d);
++    const int sum = warp_reduce_sum<8>((int)q.x + q.y + q.z + q.w);
++    ((char4 *)packed[i/8].qs)[i%8] = q;
++    if (i%8 == 0) packed[i/8].ds = make_half2(d, d * sum);
++}
++
++static bool try_qwen4_gdn_norm(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
++    auto * rms = graph->nodes[i];
++    if (rms->op != GGML_OP_RMS_NORM || rms->ne[0] != 128 || ggml_nelements(rms) != 4096 ||
++        ctx.curr_stream_no != 0 || i+5 >= graph->n_nodes) return false;
++    auto * mul = graph->nodes[i+1];
++    auto * sig = graph->nodes[i+4];
++    auto * dst = graph->nodes[i+5];
++    if (mul->op != GGML_OP_MUL || mul->src[0] != rms || ggml_nelements(mul->src[1]) != 128 ||
++        graph->nodes[i+2]->op != GGML_OP_VIEW || graph->nodes[i+3]->op != GGML_OP_VIEW ||
++        sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID ||
++        dst->op != GGML_OP_MUL || dst->src[0] != mul || dst->src[1] != sig ||
++        !ggml_are_same_shape(rms, sig) || !ggml_node_has_n_uses(graph, i, 1) ||
++        !ggml_node_has_n_uses(graph, i+1, 1) || !ggml_node_has_n_uses(graph, i+4, 1)) return false;
++    auto * scratch = ggml_cuda_convert_scratch(dst);
++    if (!scratch || ggml_nbytes(scratch) < 128*sizeof(block_q8_1)) return false;
++    for (auto * t : { rms->src[0], mul->src[1], sig->src[0], dst }) {
++        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || (uintptr_t)t->data % 16 ||
++            (t->data != dst->data && ggml_cuda_tensors_overlap(t, dst))) return false;
++    }
++    ctx.convert_scratch_set(scratch, ggml_nrows(dst), GGML_TYPE_Q8_1);
++    qwen4_gdn_norm<<<32, 32, 0, ctx.stream()>>>((const float4 *)rms->src[0]->data,
++        (const float4 *)mul->src[1]->data, (const float4 *)sig->src[0]->data,
++        (float4 *)dst->data, (block_q8_1 *)scratch->data, ggml_get_op_params_f32(rms, 0));
 +    return true;
 +}
 +
@@ -295,12 +347,13 @@
 +
  // try and fuse nodes and return the number of nodes to skip
  int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    if (try_qwen4_gdn_norm(*cuda_ctx, cgraph, i)) return 5;
 +    if (try_qwen4_gate(*cuda_ctx, cgraph, i)) return 2;
 +    if (int n = try_qwen4_hc(*cuda_ctx, cgraph, i)) return n;
      if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
          return n;
      }
-@@ -2560,6 +2760,7 @@
+@@ -2560,6 +2813,7 @@
      }
 
      if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
@@ -308,7 +361,7 @@
          ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
          return 2;
      }
-@@ -2705,6 +2906,15 @@
+@@ -2705,6 +2959,17 @@
      return src1;
  }
 
@@ -316,6 +369,8 @@
 +// stream ends exactly at the MMVQ padding boundary: concatenating their
 +// Q8_1 rows is byte-identical to quantizing the contiguous flattened row.
 +static bool qwen4_flat_hc(const ggml_tensor * producer, const ggml_tensor * input) {
++    if (producer->ne[0] == 128 && input->ne[0] == 4096 && ggml_nelements(input) == 4096 &&
++        ggml_nelements(producer) == 4096 && ggml_is_contiguous(producer)) return true;
 +    return producer->ne[0] == 2048 && input->ne[0] == 8192 &&
 +           2048 % MATRIX_ROW_PADDING == 0 && ggml_nelements(input) == 8192 &&
 +           ggml_nelements(producer) == 8192 && ggml_is_contiguous(producer);
@@ -324,7 +379,7 @@
  const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const ggml_type type) {
      if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
          return nullptr;
-@@ -2713,12 +2923,13 @@
+@@ -2713,12 +2978,13 @@
      const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
      const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
      if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
@@ -340,7 +395,7 @@
              ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != type) {
          return nullptr;
      }
-@@ -2768,6 +2979,16 @@
+@@ -2768,6 +3034,16 @@
      for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
          ggml_tensor * node = cgraph->nodes[i];
          ggml_tensor * mul  = cgraph->nodes[i + 1];
@@ -357,7 +412,21 @@
          if (node->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
              continue;
          }
-@@ -2797,7 +3018,8 @@
+@@ -2779,6 +3055,13 @@
+         if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
+             continue;
+         }
++        if (ne0 == 128 && ggml_nelements(mul) == 4096 && i+5 < cgraph->n_nodes) {
++            auto * dst = cgraph->nodes[i+5];
++            if (dst->op == GGML_OP_MUL && dst->src[0] == mul && dst->src[1]->op == GGML_OP_UNARY) {
++                dst->extra = nullptr;
++                producers[dst] = { i, -1 };
++            }
++        }
+         producers[mul] = { i, -1 };
+     }
+
+@@ -2797,7 +3080,8 @@
              continue;
          }
          auto it = producers.find(ggml_cuda_convert_producer(src1));
