@@ -10,7 +10,7 @@ RUN HIPCXX=/opt/rocm/llvm/bin/clang++ HIP_PATH=/opt/rocm cmake -B build -G Ninja
     && cmake --build build --target llama --parallel 14
 COPY src src-kiminagi
 COPY benchmark/*.cpp benchmark/*.h benchmark/
-RUN set -e; flags="-std=c++17 -O3 -Isrc-kiminagi -Iinclude -Iggml/include"; \
+RUN set -e; flags="-std=c++20 -O3 -Isrc-kiminagi -Iinclude -Iggml/include"; \
     g++ $flags -c src-kiminagi/engine.cpp -o engine.o; \
     for app in src-kiminagi/main benchmark/quick benchmark/suite; do \
       g++ $flags "$app.cpp" engine.o -Lbuild/bin -Wl,-rpath,/opt/kiminagi -Wl,-rpath-link,build/bin \

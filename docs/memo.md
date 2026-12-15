@@ -4,7 +4,7 @@
 
 RX 7800 XT 16 GiB × 2 で Unsloth Qwen4-35B-A3B UD-IQ4_XS の単一リクエストの生成速度を優先する。
 
-- [Dockerfile](../Dockerfile) で ROCm 10.2.0 と llama.cpp のコミットを固定し、C++17 と HIP で gfx1101 向けにビルドする。
+- [Dockerfile](../Dockerfile) で ROCm 10.2.0 と llama.cpp のコミットを固定し、推論エンジン、CLI、両ベンチマークは C++20 でビルドする。llama.cpp と ggml は各プロジェクトの標準設定を使い、HIP の対象を gfx1101 に指定する。
 - [compose.yaml](../compose.yaml) は Hugging Face のキャッシュから GGUF 2ファイルを個別に読み取り専用でマウントする。モデル更新時はリビジョンとファイル名を [README](../README.md) の取得手順と揃える。
 - [推論処理](../src/engine.cpp) はモデル付属のチャットテンプレートに合わせて reasoning effort を off に設定する。
 
