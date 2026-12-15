@@ -1,0 +1,32 @@
+# Local configuration and weights
+.env
+.env.*
+!.env.example
+/compose.override.yaml
+/compose.override.yml
+/models/
+*.gguf
+*.safetensors
+
+# C++ / CMake
+/build*/
+/cmake-build-*/
+/CMakeFiles/
+/CMakeCache.txt
+/CMakeUserPresets.json
+/compile_commands.json
+*.o
+*.a
+*.so
+*.so.*
+/kiminagi
+/benchmark/quick
+/benchmark/suite
+
+# Per-run output (README baselines are explicitly staged)
+/benchmark/log/*.csv
+/benchmark/log/*.csv.failed
+*.log
+*.profraw
+*.profdata
+/.cache/
