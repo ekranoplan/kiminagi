@@ -13,33 +13,57 @@ static __global__ void qwen4_shared_gate(const float * gate, const float * share
     out[i] = routed[i] + product;
 }
 
+// The allocator may reuse a residual row for a different normalized
+// row or for packed bytes. Read all four streams before any store.
+// Preserve the two wave reductions per 2048-element row.
 static __global__ void qwen4_post_norm(const float4 * x, const float4 * residual,
         const float * inject, const float4 * gamma, float4 * post, float4 * norm,
         block_q8_1 * packed, float eps) {
-    __shared__ float shared[32];
-    const int i = blockIdx.x * 512 + threadIdx.x;
-    const float p = 2.0f * (1.0f / (1.0f + expf(-inject[blockIdx.x])));
-    const float4 a = x[threadIdx.x], b = residual[i], m = gamma[i];
-    float4 r = make_float4(a.x*p+b.x, a.y*p+b.y, a.z*p+b.z, a.w*p+b.w);
-    post[i] = r;
-    const float sq = r.x*r.x + r.y*r.y + r.z*r.z + r.w*r.w;
-    const float scale = rsqrtf(block_reduce<block_reduce_method::SUM, 512>(sq, shared) / 2048.0f + eps);
-    const float4 v = make_float4(scale*r.x*m.x, scale*r.y*m.y, scale*r.z*m.z, scale*r.w*m.w);
-    norm[i] = v;
-    const float peak = warp_reduce_max<8>(fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
-    const float d = peak / 127.0f;
-    char4 q;
-    q.x = peak == 0 ? 0 : roundf(v.x / d);
-    q.y = peak == 0 ? 0 : roundf(v.y / d);
-    q.z = peak == 0 ? 0 : roundf(v.z / d);
-    q.w = peak == 0 ? 0 : roundf(v.w / d);
-    const int sum = warp_reduce_sum<8>((int)q.x + q.y + q.z + q.w);
-    ((char4 *)packed[i/8].qs)[i%8] = q;
-    if (i%8 == 0) packed[i/8].ds = make_half2(d, d * sum);
+    __shared__ float partial[4][16];
+    const int tid = threadIdx.x, lane = tid % 32;
+    const float4 a = x[tid % 512];
+    float4 rows[2], factors[2];
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = tid + 1024*j;
+        const float p = 2.0f * (1.0f / (1.0f + expf(-inject[i/512])));
+        factors[j] = gamma[i];
+        const float4 b = residual[i];
+        const float4 r = make_float4(a.x*p+b.x, a.y*p+b.y, a.z*p+b.z, a.w*p+b.w);
+        rows[j] = r;
+        const float sq = r.x*r.x + r.y*r.y + r.z*r.z + r.w*r.w;
+        const float sum = warp_reduce_sum<32>(sq);
+        if (lane == 0) partial[i/512][(tid%512)/32] = sum;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int i = tid + 1024*j;
+        const float4 r = rows[j], m = factors[j];
+        post[i] = r;
+        const float sumsq = warp_reduce_sum<32>(lane < 16 ? partial[i/512][lane] : 0.0f);
+        const float scale = rsqrtf(sumsq / 2048.0f + eps);
+        const float4 v = make_float4(scale*r.x*m.x, scale*r.y*m.y, scale*r.z*m.z, scale*r.w*m.w);
+        norm[i] = v;
+        const float peak = warp_reduce_max<8>(fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        const float d = peak / 127.0f;
+        char4 q;
+        q.x = peak == 0 ? 0 : roundf(v.x / d);
+        q.y = peak == 0 ? 0 : roundf(v.y / d);
+        q.z = peak == 0 ? 0 : roundf(v.z / d);
+        q.w = peak == 0 ? 0 : roundf(v.w / d);
+        const int sum = warp_reduce_sum<8>((int)q.x + q.y + q.z + q.w);
+        ((char4 *)packed[i/8].qs)[i%8] = q;
+        if (i%8 == 0) packed[i/8].ds = make_half2(d, d * sum);
+    }
 }
 
 static bool try_qwen4_post(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
-    if (i + 4 >= graph->n_nodes || ctx.curr_stream_no != 0) return false;
+    if (i + 4 >= graph->n_nodes || ctx.curr_stream_no != 0 ||
+        graph->nodes[i]->op != GGML_OP_UNARY || ggml_get_unary_op(graph->nodes[i]) != GGML_UNARY_OP_SIGMOID ||
+        !ggml_can_fuse_subgraph(graph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { i+2 }) ||
+        !ggml_check_edges(graph, i, {{1, 0, 0}, {2, 2, 1}}) ||
+        ggml_get_op_params_f32(graph->nodes[i+1], 1) != 0.0f) return false;
     auto * post = graph->nodes[i+2];
     auto * rms = graph->nodes[i+3];
     auto * norm = graph->nodes[i+4];
@@ -48,19 +72,21 @@ static bool try_qwen4_post(ggml_backend_cuda_context & ctx, ggml_cgraph * graph,
         !ggml_cuda_can_fuse(graph, i+3, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {}) ||
         post->src[3] || post->ne[0] != 2048 || post->ne[1] != 4 || ggml_nelements(post) != 8192 ||
         ggml_nelements(post->src[0]) != 2048 || ggml_nelements(graph->nodes[i]->src[0]) != 4 ||
+        !ggml_are_same_shape(post, post->src[1]) || !ggml_are_same_shape(post, norm) ||
         !ggml_are_same_shape(post, norm->src[1]) || ggml_get_op_params_f32(graph->nodes[i+1], 0) != 2.0f)
         return false;
     auto * scratch = ggml_cuda_convert_scratch(norm);
-    if (!scratch) return false;
+    if (!scratch || ggml_nbytes(scratch) < 256*sizeof(block_q8_1)) return false;
     auto * inject = graph->nodes[i]->src[0];
-    for (auto * t : { post->src[0], post->src[1], inject, post, norm, norm->src[1] }) {
+    for (auto * t : { post->src[0], post->src[1], inject, graph->nodes[i], graph->nodes[i+1], post, norm, norm->src[1] }) {
         if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || (uintptr_t)t->data % 16) return false;
     }
-    for (auto * t : { post->src[0], inject }) {
-        if (ggml_cuda_tensors_overlap(t, norm) || ggml_cuda_tensors_overlap(t, scratch)) return false;
-    }
+    // Input/output aliasing is safe across the barrier, but none of
+    // the three outputs may overlap each other.
+    if (ggml_cuda_tensors_overlap(post, norm) || ggml_cuda_tensors_overlap(post, scratch) ||
+        ggml_cuda_tensors_overlap(norm, scratch)) return false;
     ctx.convert_scratch_set(scratch, 4, GGML_TYPE_Q8_1);
-    qwen4_post_norm<<<4, 512, 0, ctx.stream()>>>((float4 *)post->src[0]->data, (float4 *)post->src[1]->data,
+    qwen4_post_norm<<<1, 1024, 0, ctx.stream()>>>((float4 *)post->src[0]->data, (float4 *)post->src[1]->data,
         (float *)inject->data, (float4 *)norm->src[1]->data, (float4 *)post->data, (float4 *)norm->data,
         (block_q8_1 *)scratch->data, ggml_get_op_params_f32(rms, 0));
     return true;
@@ -170,25 +196,41 @@ static bool try_qwen4_gate_dot(ggml_backend_cuda_context & ctx, ggml_cgraph * gr
 }
 
 // One wave per expert output, one workgroup per Q8_1 block.
+template<bool routed>
 static __global__ void qwen4_experts(const void * up, const void * gate,
         const block_q8_1 * x, const int * ids, float * out, block_q8_1 * packed) {
     __shared__ float values[32];
     const int slot = blockIdx.y;
     const int lane = threadIdx.x % 32;
     const int row = 32*blockIdx.x + threadIdx.x/32;
-    const int expert = ids[slot];
+    const int expert = routed ? ids[slot] : 0;
     if (expert < 0) {
         if (threadIdx.x < 32) out[slot*512 + blockIdx.x*32 + lane] = 0;
         if (threadIdx.x == 0) packed[slot*16 + blockIdx.x] = {};
         return;
     }
     float u = 0, g = 0;
-    #pragma unroll
-    for (int k = 0; k < 8; k += 4) {
-        const int b = k + lane/8;
-        const int off = (expert * 512 + row)*8 + b;
-        u += vec_dot_iq4_xs_q8_1(up, x+8*b, off, 4*(lane%8));
-        g += vec_dot_iq4_xs_q8_1(gate, x+8*b, off, 4*(lane%8));
+    if constexpr (routed) {
+        #pragma unroll
+        for (int k = 0; k < 8; k += 4) {
+            const int b = k + lane/8;
+            const int off = (expert * 512 + row)*8 + b;
+            u += vec_dot_iq4_xs_q8_1(up, x+8*b, off, 4*(lane%8));
+            g += vec_dot_iq4_xs_q8_1(gate, x+8*b, off, 4*(lane%8));
+        }
+    } else {
+        // Replay the eight Q8_0 wave partials in register order. Round
+        // both products before the add, as in the LDS reduction.
+        static_assert(VDR_Q8_0_Q8_1_MMVQ == 2);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int b = k*8 + lane/4;
+            float a = vec_dot_q8_0_q8_1(up, x+b, row*64+b, 2*(lane%4));
+            float c = vec_dot_q8_0_q8_1(gate, x+b, row*64+b, 2*(lane%4));
+            asm volatile("" : "+v"(a), "+v"(c));
+            u += a;
+            g += c;
+        }
     }
     u = warp_reduce_sum<32, true>(u);
     g = warp_reduce_sum<32, true>(g);
