@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 modes=(logits tokens)
 if [[ $# == 3 && ${3:-} == --extended ]]; then
-    modes+=(extended)
+    modes=(matvec "${modes[@]}" extended)
 elif [[ $# != 2 ]]; then
     echo 'usage: ./benchmark/verify BASE_IMAGE CANDIDATE_IMAGE [--extended]' >&2
     exit 2
@@ -13,7 +13,7 @@ trap 'rm -rf -- "$work"' EXIT
 # Compile the same driver for both images against the pinned llama.cpp ABI.
 builder=$(docker build -q --target build .)
 docker run --rm --entrypoint bash "$builder" -ec '
-    g++ -std=c++20 -O3 -Isrc-kiminagi -Iinclude -Iggml/include benchmark/verify.cpp engine.o \
+    g++ -std=c++20 -O3 -Isrc-kiminagi -Iinclude -Iggml/include benchmark/verify.cpp benchmark/matvec.cpp engine.o \
         -Lbuild/bin -Wl,-rpath-link,build/bin -lllama -lggml -lggml-base \
         -Wl,--wrap=llama_sampler_sample,--wrap=llama_init_from_model -o /tmp/check
     cat /tmp/check

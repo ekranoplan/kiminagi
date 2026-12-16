@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <unistd.h>
 
+int verify_matvec();
+
 static FILE * output;
 static bool logits;
 static size_t samples;
@@ -92,6 +94,7 @@ static std::vector<Request> extended_cases() {
 
 int main(int argc, char ** argv) {
     if (argc != 2) return 2;
+    if (!strcmp(argv[1], "matvec")) return verify_matvec();
     const bool extended = !strcmp(argv[1], "extended");
     logits = extended || !strcmp(argv[1], "logits");
     if (!logits && strcmp(argv[1], "tokens")) return 2;
