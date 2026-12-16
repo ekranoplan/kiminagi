@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ $# != 2 ]]; then
-    echo 'usage: ./benchmark/verify BASE_IMAGE CANDIDATE_IMAGE' >&2
+modes=(logits tokens)
+if [[ $# == 3 && ${3:-} == --extended ]]; then
+    modes+=(extended)
+elif [[ $# != 2 ]]; then
+    echo 'usage: ./benchmark/verify BASE_IMAGE CANDIDATE_IMAGE [--extended]' >&2
     exit 2
 fi
 work=$(mktemp -d)
@@ -25,7 +28,7 @@ docker run --rm --entrypoint bash "$builder" -ec '
 chmod +x "$work/topk"
 CHECK_IMAGE="$2" docker compose -f compose.yaml -f "$work/compose.yaml" \
     run --rm -T --entrypoint /tmp/topk -v "$work/topk:/tmp/topk:ro" kiminagi
-for mode in logits tokens; do
+for mode in "${modes[@]}"; do
     for index in 1 2; do
         echo "$mode ${!index}" >&2
         CHECK_IMAGE="${!index}" docker compose -f compose.yaml -f "$work/compose.yaml" \

@@ -3,6 +3,7 @@
 #include "prompts.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -40,13 +41,7 @@ extern "C" llama_token __wrap_llama_sampler_sample(llama_sampler * sampler, llam
     return id;
 }
 
-int main(int argc, char ** argv) {
-    if (argc != 2) return 2;
-    logits = !strcmp(argv[1], "logits");
-    if (!logits && strcmp(argv[1], "tokens")) return 2;
-    // Preserve stdout for the comparison data, redirect timing CSV to stderr.
-    output = fdopen(dup(STDOUT_FILENO), "wb");
-    if (!output || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
+static std::vector<Request> standard_cases() {
     auto cases = suite_round();
     cases.insert(cases.begin(), Request{"warmup", counting(), 8});
     cases.push_back({"early", "日本の首都を一語で答えてください。", 64});
@@ -70,7 +65,40 @@ int main(int argc, char ** argv) {
     if (logits) {
         for (auto & c : cases) c.limit = std::min(8, c.limit);
     }
-    const int result = execute(cases, true, 28672);
+    return cases;
+}
+
+static std::vector<Request> extended_cases() {
+    std::vector<Request> cases;
+    // Vary the prefix deterministically while keeping one token per letter.
+    // The longest prompt leaves eight slots in the suite context.
+    for (int n : {34, 47, 55, 60, 62, 66, 71, 72, 73, 127, 128, 129, 255, 256, 257,
+                  504, 505, 510, 514, 1023, 1024, 1025, 1537, 2046, 2050, 3073,
+                  4095, 4096, 4097, 4100, 4225, 8193, 16385, 28664}) {
+        std::string prefix;
+        uint32_t r = n;
+        for (int i = 32; i < n; ++i) {
+            r = r*1664525u + 1013904223u;
+            prefix += ' ';
+            prefix += char('a' + r%26);
+        }
+        cases.push_back({"extra", prefix + "日本の首都を一語で答えてください。", 8});
+    }
+    cases.push_back({"unicode", "😀 café、漢字とひらがなの違いを教えてください。", 32});
+    cases.push_back({"code", "Write a C++ class to model a GPS track with named locations.", 32});
+    cases.push_back({"blank", "", 16});
+    return cases;
+}
+
+int main(int argc, char ** argv) {
+    if (argc != 2) return 2;
+    const bool extended = !strcmp(argv[1], "extended");
+    logits = extended || !strcmp(argv[1], "logits");
+    if (!logits && strcmp(argv[1], "tokens")) return 2;
+    // Preserve stdout for the comparison data, redirect timing CSV to stderr.
+    output = fdopen(dup(STDOUT_FILENO), "wb");
+    if (!output || dup2(STDERR_FILENO, STDOUT_FILENO) < 0) return 1;
+    const int result = execute(extended ? extended_cases() : standard_cases(), true, 28672);
     fprintf(stderr, "%zu samples\n", samples);
     return result || !samples || fflush(output) || ferror(output);
 }
