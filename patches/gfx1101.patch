@@ -793,3 +793,19 @@
 
      const dim3 block_dims(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
      const dim3 grid_dims(ggml_nrows(dst), 1, 1);
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -261,6 +261,13 @@
+
+             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
+             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
++            // Qwen4 uses 8 of 256 experts. At full prefill width the average
++            // of 16 tokens hides the skew in the per-expert token counts.
++            // A wider Q4_K tile reuses weights on the more popular experts.
++            if (!fallback && src0->type == GGML_TYPE_Q4_K && ne00 == 512 && ne01 == 2048 &&
++                ne02 == 256 && n_expert_used == 8 && ne12 == 512) {
++                ncols_opt = 32;
++            }
+             if (cc == GGML_CUDA_CC_BLACKWELL && !fallback && ncols_opt <= 16 &&
+                     (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)) {
+                 ncols_opt = ncols_opt <= 8 ? 16 : 32;

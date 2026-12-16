@@ -2,7 +2,7 @@
 
 // Preserve the lane assignment and the ordered eight-wave reduction
 // of the RDNA3 MMVQ kernel while exposing all iterations to the scheduler.
-template<int K>
+template<int K, bool scale = false>
 static __global__ void qwen4_q8(const void * weights, const block_q8_1 * x, float * out) {
     static_assert(VDR_Q8_0_Q8_1_MMVQ == 2 && K % 2048 == 0);
     __shared__ float partial[7][32];
@@ -20,7 +20,7 @@ static __global__ void qwen4_q8(const void * weights, const block_q8_1 * x, floa
     #pragma unroll
     for (int i = 0; i < 7; ++i) v += partial[i][lane];
     v = warp_reduce_sum<32, true>(v);
-    if (lane == 0) out[blockIdx.x] = v;
+    if (lane == 0) out[blockIdx.x] = scale ? v * 0.25f + 0.0f : v;
 }
 
 // A 512-wide Q8_0 row has two wave partials. Keep the same

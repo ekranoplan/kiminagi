@@ -1,4 +1,5 @@
 #pragma once
+#include "qwen4-matvec.cuh"
 
 // Included by the pinned HIP backend after its graph matching helpers.
 // Shared expert gating in single-token decode. Round the product before
@@ -306,6 +307,17 @@ static bool try_qwen4_gate(ggml_backend_cuda_context & ctx, ggml_cgraph * graph,
     return true;
 }
 
+// A wave writes the 32 values and the two scale fields of a Q8_1 block.
+static __device__ __forceinline__ void qwen4_hc_pack(float a, block_q8_1 * packed, int i) {
+    const float amax = warp_reduce_max<QK8_1>(fabsf(a));
+    const float d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(a / d);
+    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
+    block_q8_1 & b = packed[i / QK8_1];
+    b.qs[i % QK8_1] = q;
+    if (i % QK8_1 == 0) b.ds = make_half2(d, d * sum);
+}
+
 // Qwen4 HC: scale all 260 outputs, activate the first 256 and prepare the
 // Q6_K projection input. The last four scaled values feed the residual path.
 static __global__ void qwen4_hc_input(const float * x, float * scaled, float * activated, block_q8_1 * packed) {
@@ -317,13 +329,7 @@ static __global__ void qwen4_hc_input(const float * x, float * scaled, float * a
 
     const float a = ggml_cuda_op_silu_single(v);
     activated[i] = a;
-    const float amax = warp_reduce_max<QK8_1>(fabsf(a));
-    const float d = amax / 127.0f;
-    const int8_t q = amax == 0.0f ? 0 : roundf(a / d);
-    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
-    block_q8_1 & b = packed[i / QK8_1];
-    b.qs[i % QK8_1] = q;
-    if (i % QK8_1 == 0) b.ds = make_half2(d, d * sum);
+    qwen4_hc_pack(a, packed, i);
 }
 
 // Each 256-column Q6_K row has just 16 nonzero lane contributions.
@@ -341,11 +347,25 @@ static __global__ void qwen4_hc_up(const void * weights, const block_q8_1 * pack
 
 // Each half-wave computes four gates for the same feature. Reuse
 // their reductions immediately, then pack one Q8_1 block per workgroup.
-static __global__ void qwen4_hc_mix(const void * weights, const block_q8_1 * packed,
+template<bool fused>
+static __global__ void qwen4_hc_mix(const void * weights, const void * input,
         float * gates, const float * x, float * out, block_q8_1 * dst) {
     __shared__ float values[32];
     const int lane = threadIdx.x % 16;
     const int col = blockIdx.x * 32 + threadIdx.x / 16;
+    // Repack the same 256 scaled features in LDS in every group.
+    // This avoids one launch and one global intermediate per HC step.
+    const block_q8_1 * packed = (const block_q8_1 *)input;
+    __shared__ block_q8_1 work[8];
+    if constexpr (fused) {
+        const int i = threadIdx.x;
+        if (i < 256) {
+            const float a = ggml_cuda_op_silu_single(((const float *)input)[i]);
+            qwen4_hc_pack(a, work, i);
+        }
+        __syncthreads();
+        packed = work;
+    }
     float sum = 0;
     #pragma unroll
     for (int h = 0; h < 4; ++h) {
@@ -363,15 +383,13 @@ static __global__ void qwen4_hc_mix(const void * weights, const block_q8_1 * pac
     if (threadIdx.x >= 32) return;
     const float a = values[threadIdx.x];
     out[blockIdx.x * 32 + threadIdx.x] = a;
-    const float amax = warp_reduce_max<32>(fabsf(a));
-    const float d = amax / 127.0f;
-    const int8_t q = amax == 0.0f ? 0 : roundf(a / d);
-    const int qsum = warp_reduce_sum<32, true>((int) q);
-    dst[blockIdx.x].qs[threadIdx.x] = q;
-    if (threadIdx.x == 0) dst[blockIdx.x].ds = make_half2(d, d * qsum);
+    qwen4_hc_pack(a, dst, blockIdx.x * 32 + threadIdx.x);
 }
 
-static int try_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+static int try_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int start) {
+    const bool fuse = graph->nodes[start]->op == GGML_OP_MUL_MAT;
+    const int i = start + int(fuse);
+    if (i >= graph->n_nodes) return 0;
     ggml_tensor * scale = graph->nodes[i];
     if (scale->op != GGML_OP_SCALE || scale->ne[0] != 260 || !ggml_is_vector(scale) ||
         ggml_get_op_params_f32(scale, 0) != 0.25f || ggml_get_op_params_f32(scale, 1) != 0.0f) return 0;
@@ -391,27 +409,48 @@ static int try_qwen4_hc(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, in
         if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) return 0;
     }
     if (ggml_cuda_tensors_overlap(scale, act)) return 0;
-    ggml_cuda_pool_alloc<block_q8_1> packed(ctx.pool(), 256 / QK8_1);
-    qwen4_hc_input<<<1, 288, 0, ctx.stream()>>>((const float *) scale->src[0]->data,
-        (float *) scale->data, (float *) act->data, packed.get());
     int k = j + 2;
     while (k < graph->n_nodes && graph->nodes[k]->op == GGML_OP_RESHAPE) ++k;
-    if (ctx.curr_stream_no == 0 && k < graph->n_nodes) {
-        auto * dst = graph->nodes[k];
-        if (dst->op == GGML_OP_DSV4_HC_PRE && dst->src[1]->view_src == mm &&
-            dst->src[0]->ne[0] == 2048 && dst->src[0]->ne[1] == 4 && ggml_nelements(dst) == 2048 &&
-            ggml_get_op_params_f32(dst, 0) == 0.25f && ggml_get_op_params_i32(dst, 1) &&
-            dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst->src[0]) && ggml_is_contiguous(dst) &&
-            !ggml_cuda_tensors_overlap(dst, mm) && !ggml_cuda_tensors_overlap(dst, dst->src[0])) {
-            if (auto * scratch = ggml_cuda_convert_scratch(dst)) {
-                ctx.convert_scratch_set(scratch, 1, GGML_TYPE_Q8_1);
-                qwen4_hc_mix<<<64, 512, 0, ctx.stream()>>>(mm->src[0]->data, packed.get(),
-                    (float *) mm->data, (const float *) dst->src[0]->data, (float *) dst->data,
-                    (block_q8_1 *) scratch->data);
-                return k - i;
-            }
-        }
+    auto * dst = k < graph->n_nodes ? graph->nodes[k] : nullptr;
+    ggml_tensor * scratch = nullptr;
+    if (ctx.curr_stream_no == 0 && dst && dst->op == GGML_OP_DSV4_HC_PRE && dst->src[1]->view_src == mm &&
+        dst->src[0]->ne[0] == 2048 && dst->src[0]->ne[1] == 4 && ggml_nelements(dst) == 2048 &&
+        ggml_get_op_params_f32(dst, 0) == 0.25f && ggml_get_op_params_i32(dst, 1) &&
+        dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst->src[0]) && ggml_is_contiguous(dst) &&
+        !ggml_cuda_tensors_overlap(dst, mm) && !ggml_cuda_tensors_overlap(dst, dst->src[0])) {
+        scratch = ggml_cuda_convert_scratch(dst);
     }
-    qwen4_hc_up<<<1024, 128, 0, ctx.stream()>>>(mm->src[0]->data, packed.get(), (float *) mm->data);
+
+    // Optionally include the Q8_0 projection before SCALE. The four
+    // injection values stay live in scale. Only the projection and the
+    // SiLU output may be omitted, and only if they have no other uses.
+    ggml_cuda_pool_alloc<block_q8_1> packed(ctx.pool());
+    if (fuse) {
+        auto * proj = graph->nodes[start];
+        auto * w = proj->src[0];
+        auto * x = proj->src[1];
+        if (!scratch || scale->src[0] != proj || !ggml_is_vector(proj) || proj->ne[0] != 260 ||
+            w->type != GGML_TYPE_Q8_0 || w->ne[0] != 8192 || !ggml_is_matrix(w) || !ggml_is_contiguous(w) ||
+            ggml_get_src_scale(proj, 0) || !ggml_is_vector(x) || !x->view_src || !ggml_is_contiguous(x) ||
+            !ggml_node_has_n_uses(graph, start, 1) || !ggml_node_has_n_uses(graph, j, 1) ||
+            ggml_cuda_tensors_overlap(scale, mm) || ggml_cuda_tensors_overlap(scale, dst) ||
+            ggml_cuda_tensors_overlap(scale, scratch) || ggml_cuda_tensors_overlap(scale, dst->src[0])) return 0;
+        auto * data = (const block_q8_1 *)ggml_cuda_convert_lookup(ctx, x, GGML_TYPE_Q8_1);
+        auto * in = ggml_cuda_convert_scratch(x->view_src);
+        if (!data || !in || in->data != data || ggml_cuda_tensors_overlap(scale, in)) return 0;
+        qwen4_q8<8192, true><<<260, 256, 0, ctx.stream()>>>(w->data, data, (float *)scale->data);
+    } else {
+        packed.alloc(256 / QK8_1);
+        qwen4_hc_input<<<1, 288, 0, ctx.stream()>>>((const float *)scale->src[0]->data,
+            (float *)scale->data, (float *)act->data, packed.get());
+    }
+    if (scratch) {
+        ctx.convert_scratch_set(scratch, 1, GGML_TYPE_Q8_1);
+        auto kernel = fuse ? qwen4_hc_mix<true> : qwen4_hc_mix<false>;
+        kernel<<<64, 512, 0, ctx.stream()>>>(mm->src[0]->data, fuse ? scale->data : packed.get(),
+            (float *)mm->data, (const float *)dst->src[0]->data, (float *)dst->data, (block_q8_1 *)scratch->data);
+        return k - start;
+    }
+    qwen4_hc_up<<<1024, 128, 0, ctx.stream()>>>(mm->src[0]->data, packed.get(), (float *)mm->data);
     return j + 1 - i;
 }
