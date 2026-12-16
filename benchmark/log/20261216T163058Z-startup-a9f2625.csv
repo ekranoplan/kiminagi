@@ -1,0 +1,11 @@
+round,image,layers,first_output_s,total_s,prompt_tokens,prefill_ms,decode_steps,decode_tok_s
+1,kiminagi:perfbase16,29/11,3.8858,6.7836,39,537.7,255,99.51
+1,kiminagi:perf16warm,29/11,3.6817,6.4051,39,524.0,255,107.59
+2,kiminagi:perf16warm,29/11,3.6692,6.3795,39,525.2,255,107.89
+2,kiminagi:perfbase16,29/11,3.8455,6.7678,39,534.5,255,99.03
+3,kiminagi:perfbase16,29/11,3.8551,6.7611,39,538.7,255,99.33
+3,kiminagi:perf16warm,29/11,3.6900,6.4150,39,531.4,255,107.66
+4,kiminagi:perf16warm,29/11,3.6857,6.3921,39,525.3,255,107.50
+4,kiminagi:perfbase16,29/11,3.8524,6.7801,39,535.1,255,99.20
+5,kiminagi:perfbase16,29/11,3.8644,6.7756,39,538.0,255,99.10
+5,kiminagi:perf16warm,29/11,3.6875,6.4368,39,525.2,255,107.61

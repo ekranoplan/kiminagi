@@ -43,6 +43,8 @@ docker compose run --rm -T kiminagi "$prompt" 256 >"$work/before.txt" 2>"$work/b
 
 ### 比較の基準値
 
+直近の比較は[変更前後の総合試験](memo.md#a9f2625-の総合試験)と[起動時間の比較](memo.md#起動時間の比較)を参照する。以下は過去の構成の記録。
+
 実装 `25c8795` の [quick](../benchmark/log/20261215T134210Z-quick-25c8795-Vdigpp.csv) は74.09 tok/s。[suite](../benchmark/log/20261215T133628Z-suite-25c8795-CgCMML.csv) の各3回の中央値を以下に示す。全15件が生成上限に達した。
 
 | 条件 | 入力トークン数 | 最大生成数 | Prefill ms | Decode tok/s |
@@ -97,9 +99,12 @@ docker compose build
 docker compose run --rm -T kiminagi "$prompt" 256 >"$work/after.txt" 2>"$work/after.log"
 cmp "$work/before.txt" "$work/after.txt"
 ./benchmark/verify "$base_image" kiminagi --extended
+./benchmark/startup "$base_image" kiminagi >"$work/startup.csv"
 ```
 
-   [回帰試験](../benchmark/verify)は候補の HIP バックエンドで Top-K とマスクを CPU の参照結果と照合し、両イメージの全語彙 logits と GPU greedy のトークン ID を比較する。`--extended` を付けると、空入力、Unicode、コード、最大28,664トークンの入力の追加比較も行う。両イメージの llama.cpp の ABI は同じものを使う。検証ドライバには候補の `engine.o` をリンクするので、CLI 同士の比較も行う。
+   [回帰試験](../benchmark/verify)は候補の HIP バックエンドで Top-K とマスクを CPU の参照結果と照合し、両イメージの全語彙 logits と GPU greedy のトークン ID を比較する。`--extended` を付けると、Q4_K・Q5_K・Q8_0 の行列ベクトル積を単独で比較し、空入力、Unicode、コード、最大28,664トークンの入力についても全語彙 logits を比較する。両イメージの llama.cpp の ABI は同じものを使う。検証ドライバには候補の `engine.o` をリンクするので、CLI 同士の比較も行う。
+
+   [起動試験](../benchmark/startup)はホストの Python 3 で両イメージの CLI を各5回、先に実行する側を入れ替えながら測る。CSV の `first_output_s` は Docker Compose の起動直前から標準出力の最初の1バイトまで、`total_s` は起動直前から終了までの秒数。ファイルキャッシュは削除しない。出力全文・層分割・入力トークン数・Decode ステップ数のいずれかが変わると試験は失敗する。
 
 3. 出力差があれば最初に異なるトークンから原因を追う。数値演算を変えた場合は同じ入力列で基準実装と logits や中間結果の最大絶対誤差・相対誤差を比較し、greedy の選択も確認する。精度低下や説明できない差が残る変更は採用しない。
 4. 日本語、コード、早期終了、マイクロバッチ境界の前後、長文でも確認する。通常の CLI は入力と生成の合計が4,096トークン以内。これを超える比較には suite と同じ容量の検証用実行でトークン列を取得する。速度用 CSV には生成内容が残らない。
