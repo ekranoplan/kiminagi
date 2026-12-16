@@ -28,6 +28,8 @@ git status --short --branch
 git rev-parse HEAD
 docker compose config -q
 docker compose build
+base_image="kiminagi:before-$(git rev-parse --short HEAD)"
+docker image tag kiminagi "$base_image"
 work=$(mktemp -d)
 printf '%s\n' "$work"
 prompt='再帰と反復の違いを、具体例を使って日本語で説明してください。'
@@ -94,7 +96,10 @@ gfx1101 向けの生成命令、VGPR、LDS、レジスタ退避を確認する�
 docker compose build
 docker compose run --rm -T kiminagi "$prompt" 256 >"$work/after.txt" 2>"$work/after.log"
 cmp "$work/before.txt" "$work/after.txt"
+./benchmark/verify "$base_image" kiminagi --extended
 ```
+
+   [回帰試験](../benchmark/verify)は候補の HIP バックエンドで Top-K とマスクを CPU の参照結果と照合し、両イメージの全語彙 logits と GPU greedy のトークン ID を比較する。`--extended` を付けると、空入力、Unicode、コード、最大28,664トークンの入力の追加比較も行う。両イメージの llama.cpp の ABI は同じものを使う。検証ドライバには候補の `engine.o` をリンクするので、CLI 同士の比較も行う。
 
 3. 出力差があれば最初に異なるトークンから原因を追う。数値演算を変えた場合は同じ入力列で基準実装と logits や中間結果の最大絶対誤差・相対誤差を比較し、greedy の選択も確認する。精度低下や説明できない差が残る変更は採用しない。
 4. 日本語、コード、早期終了、マイクロバッチ境界の前後、長文でも確認する。通常の CLI は入力と生成の合計が4,096トークン以内。これを超える比較には suite と同じ容量の検証用実行でトークン列を取得する。速度用 CSV には生成内容が残らない。
