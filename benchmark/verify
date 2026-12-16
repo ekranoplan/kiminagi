@@ -17,6 +17,14 @@ docker run --rm --entrypoint bash "$builder" -ec '
 ' >"$work/check"
 chmod +x "$work/check"
 printf 'services:\n  kiminagi:\n    image: ${CHECK_IMAGE:?}\n' >"$work/compose.yaml"
+docker run --rm --entrypoint bash "$builder" -ec '
+    g++ -std=c++20 -O3 -Iggml/include benchmark/topk.cpp -Lbuild/bin \
+        -Wl,-rpath-link,build/bin -lggml -lggml-base -o /tmp/topk
+    cat /tmp/topk
+' >"$work/topk"
+chmod +x "$work/topk"
+CHECK_IMAGE="$2" docker compose -f compose.yaml -f "$work/compose.yaml" \
+    run --rm -T --entrypoint /tmp/topk -v "$work/topk:/tmp/topk:ro" kiminagi
 for mode in logits tokens; do
     for index in 1 2; do
         echo "$mode ${!index}" >&2

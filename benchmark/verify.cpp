@@ -2,6 +2,7 @@
 #include "llama.h"
 #include "prompts.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -28,7 +29,9 @@ extern "C" llama_token __wrap_llama_sampler_sample(llama_sampler * sampler, llam
     if (logits) {
         const size_t n = llama_vocab_n_tokens(vocab);
         const float * row = llama_get_logits_ith(ctx, idx);
-        if (!row || fwrite(row, sizeof(float), n, output) != n)
+        if (!row || !std::all_of(row, row+n, [](float v) { return std::isfinite(v); }))
+            throw std::runtime_error("Missing or non-finite logits at sample " + std::to_string(samples));
+        if (fwrite(row, sizeof(float), n, output) != n)
             throw std::runtime_error("Could not write logits");
     } else if (fwrite(&id, sizeof(id), 1, output) != 1) {
         throw std::runtime_error("Could not write token");
@@ -47,6 +50,16 @@ int main(int argc, char ** argv) {
     auto cases = suite_round();
     cases.insert(cases.begin(), Request{"warmup", counting(), 8});
     cases.push_back({"early", "日本の首都を一語で答えてください。", 64});
+    // Exercise the convolution and GDN dispatch boundaries on the
+    // pinned tokenizer. Keep these additional cases out of timing runs.
+    if (logits) {
+        const auto capital = cases.back().text;
+        for (int n : {33, 63, 64, 65}) {
+            std::string prefix;
+            for (int i = 32; i < n; ++i) prefix += " x";
+            cases.push_back({"recurrent", prefix + capital, 8});
+        }
+    }
     // Each additional " x" contributes one token with the pinned tokenizer.
     for (int n : {511, 512, 513, 2047, 2048, 2049}) {
         if (!logits && n > 513) continue;
