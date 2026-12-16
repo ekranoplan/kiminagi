@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Measure a fresh CLI process for each request, including Docker and model loading."""
+
+import csv
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+
+PROMPT = "再帰と反復の違いを、具体例を使って日本語で説明してください。"
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def measure(image, override):
+    cmd = ["docker", "compose", "-f", "compose.yaml", "-f", str(override),
+           "run", "--rm", "-T", "kiminagi", PROMPT, "256"]
+    env = dict(os.environ, CHECK_IMAGE=image)
+    # Keep diagnostics off the timed output stream without blocking a full pipe.
+    with tempfile.TemporaryFile() as log:
+        start = time.monotonic()
+        with subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=log) as proc:
+            first = proc.stdout.read(1)
+            mark = time.monotonic()
+            output = first + proc.stdout.read()
+            status = proc.wait()
+            end = time.monotonic()
+        log.seek(0)
+        text = log.read().decode(errors="replace")
+    split = re.search(r"decoder blocks (\d+/\d+)", text)
+    stats = re.search(r"prefill (\d+) tokens ([\d.]+) ms, decode (\d+) steps ([\d.]+) tok/s", text)
+    if status or not first or not split or not stats:
+        sys.stderr.write(text)
+        sys.exit(f"Could not measure {image} (exit code {status})")
+    tokens, prefill, steps, rate = stats.groups()
+    key = (output, split[1], tokens, steps)
+    return key, [split[1], f"{mark-start:.4f}", f"{end-start:.4f}", tokens, prefill, steps, rate]
+
+
+def main():
+    if len(sys.argv) != 3:
+        print("usage: ./benchmark/startup BASE_IMAGE CANDIDATE_IMAGE", file=sys.stderr)
+        sys.exit(2)
+    images = sys.argv[1:]
+    rows = csv.writer(sys.stdout, lineterminator="\n")
+    rows.writerow(["round", "image", "layers", "first_output_s", "total_s",
+                   "prompt_tokens", "prefill_ms", "decode_steps", "decode_tok_s"])
+    reference = None
+    with tempfile.TemporaryDirectory() as work:
+        override = Path(work) / "compose.yaml"
+        override.write_text("services:\n  kiminagi:\n    image: ${CHECK_IMAGE:?}\n")
+        for trial in range(1, 6):
+            order = images if trial % 2 else reversed(images)
+            for image in order:
+                key, result = measure(image, override)
+                if reference is None:
+                    reference = key
+                if key != reference:
+                    sys.exit(f"Output, GPU split or token counts changed for {image} in round {trial}")
+                rows.writerow([trial, image, *result])
+                sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

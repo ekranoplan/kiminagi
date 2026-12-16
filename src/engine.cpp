@@ -4,6 +4,7 @@
 #include "engine.h"
 #include <cstdio>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -61,8 +62,18 @@ static void run(const std::vector<Request>& requests, bool benchmark, int capaci
     mp.n_gpu_layers = 42;
     mp.split_mode = LLAMA_SPLIT_MODE_LAYER;
     mp.tensor_split = split;
+    // The first HIP buffer clear initializes device code. Overlap it with
+    // GGUF metadata and vocabulary loading, after choosing the layer split.
+    // The worker owns only its small buffer and never accesses the model.
+    auto ready = std::async([type = ggml_backend_dev_buffer_type(devices[0])] {
+        if (auto * buffer = ggml_backend_buft_alloc_buffer(type, 4096)) {
+            ggml_backend_buffer_clear(buffer, 0);
+            ggml_backend_buffer_free(buffer);
+        }
+    });
     std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
         llama_model_load_from_file(model_path, mp), llama_model_free);
+    ready.get();
     if (!model) throw std::runtime_error("Model load failed");
     auto vocab = llama_model_get_vocab(model.get());
     std::unique_ptr<llama_sampler, decltype(&llama_sampler_free)> sampler(
